@@ -321,6 +321,16 @@ def search_all(
 # ======================================================================================
 # 3. Paying
 # ======================================================================================
+def can_pay(tx: Transaction, user: User) -> bool:
+    return (
+        tx.customer_id == user.id
+        and tx.paid_at is None
+        and tx.payment_due
+        and tx.status not in FINAL_STATUSES
+        and tx.amount_minor > 0
+    )
+
+
 def start_payment(
     db: Session, user: User, tx_id: uuid.UUID, method: PaymentMethod
 ) -> tuple[Payment, str, str | None]:
@@ -334,10 +344,15 @@ def start_payment(
         raise Forbidden("This is not your transaction", code="forbidden")
     if tx.paid_at is not None:
         raise Conflict("This transaction is already paid", code="already_paid")
-    if not tx.payment_due or tx.status in FINAL_STATUSES:
+    if not can_pay(tx, user):
         raise UnprocessableEntity("This transaction is not ready for payment", code="not_payable")
-    if tx.amount_minor <= 0:
-        raise UnprocessableEntity("There is nothing to pay", code="not_payable")
+    active = db.scalar(
+        select(Payment.id)
+        .where(Payment.transaction_id == tx.id, Payment.status == PaymentStatus.INITIATED)
+        .limit(1)
+    )
+    if active is not None:
+        raise Conflict("A payment is already in progress for this transaction", code="payment_in_progress")
 
     gateway = registry.get_payments()
     reference = f"AS-{tx.ref}-{uuid.uuid4().hex[:8]}"
@@ -368,7 +383,7 @@ def start_payment(
     return payment, init.authorization_url, init.access_code
 
 
-def confirm_payment(db: Session, reference: str) -> Transaction:
+def confirm_payment(db: Session, reference: str, *, viewer: User | None = None) -> Transaction:
     """Ask the gateway whether a payment succeeded and apply the result (idempotent).
 
     Called by the client after the hosted checkout closes (`POST /payments/{ref}/verify`)
@@ -378,6 +393,8 @@ def confirm_payment(db: Session, reference: str) -> Transaction:
     if payment is None:
         raise NotFound("Payment not found", code="payment_not_found")
     tx = get_transaction(db, payment.transaction_id, lock=True)
+    if viewer is not None and not can_view(tx, viewer):
+        raise Forbidden("This is not your payment", code="forbidden")
     if payment.status == PaymentStatus.SUCCEEDED:
         return tx  # already applied
     try:
@@ -839,6 +856,15 @@ def open_dispute(db: Session, user: User, tx_id: uuid.UUID, reason: str) -> Disp
         "dispute.opened", dispute_id=str(dispute.id), transaction_id=str(tx.id), ref=dispute.ref
     )
     return dispute
+
+
+def latest_transaction_dispute(db: Session, tx_id: uuid.UUID) -> Dispute | None:
+    return db.scalar(
+        select(Dispute)
+        .where(Dispute.transaction_id == tx_id)
+        .order_by(Dispute.created_at.desc(), Dispute.id.desc())
+        .limit(1)
+    )
 
 
 def get_dispute(db: Session, dispute_id: uuid.UUID) -> Dispute:

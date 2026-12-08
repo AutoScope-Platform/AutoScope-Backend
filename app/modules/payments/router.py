@@ -58,6 +58,7 @@ from app.modules.payments.schemas import (
     PayoutSettingsOut,
     ReceiptOut,
     ResolveIn,
+    TransactionDetailOut,
     TransactionOut,
     TransactionPage,
     VerifyOut,
@@ -83,6 +84,11 @@ def pay(
     db: Session = Depends(get_db),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ) -> dict:
+    # Serialize reads of the idempotency record with the transaction's payment starts.
+    tx = service.get_transaction(db, body.transaction_id, lock=True)
+    if tx.customer_id != user.id:
+        raise Forbidden("This is not your transaction", code="forbidden")
+
     def operation() -> dict:
         payment, url, code = service.start_payment(db, user, body.transaction_id, body.method)
         return {"reference": payment.reference, "authorization_url": url, "access_code": code}
@@ -101,9 +107,7 @@ def pay(
     dependencies=[Depends(user_rate_limit("pay-verify", 30, 60))],
 )
 def verify(reference: str, user: CurrentUser, db: Session = Depends(get_db)) -> VerifyOut:
-    tx = service.confirm_payment(db, reference)
-    if not service.can_view(tx, user):
-        raise Forbidden("This is not your payment", code="forbidden")
+    tx = service.confirm_payment(db, reference, viewer=user)
     return VerifyOut(transaction=TransactionOut.model_validate(tx))
 
 
@@ -151,7 +155,7 @@ def activity(
 
 @router.get(
     "/transactions/{reference}",
-    response_model=TransactionOut,
+    response_model=TransactionDetailOut,
     summary="One transaction by reference (e.g. ORD-80312)",
     responses=error_responses(403, 404),
 )
@@ -159,7 +163,9 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
     tx = service.get_transaction_by_ref(db, reference)
     if not service.can_view(tx, user):
         raise Forbidden("This is not your transaction", code="forbidden")
-    return tx
+    return TransactionDetailOut(
+        **TransactionOut.model_validate(tx).model_dump(), can_pay=service.can_pay(tx, user)
+    )
 
 
 def _visible_tx(db: Session, reference: str, user: User):
@@ -301,6 +307,18 @@ def _detail(db: Session, dispute, user: User) -> DisputeDetailOut:
     return DisputeDetailOut(
         **base, messages=[DisputeMessageOut.model_validate(m) for m in messages]
     )
+
+
+@router.get(
+    "/transactions/{reference}/dispute",
+    response_model=DisputeDetailOut | None,
+    summary="Latest dispute for a transaction",
+    responses=error_responses(403, 404),
+)
+def transaction_dispute(reference: str, user: CurrentUser, db: Session = Depends(get_db)):
+    tx = _visible_tx(db, reference, user)
+    dispute = service.latest_transaction_dispute(db, tx.id)
+    return _detail(db, dispute, user) if dispute is not None else None
 
 
 @router.get(

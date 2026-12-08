@@ -44,6 +44,10 @@ class TransactionOut(_Orm):
     completed_at: datetime | None
 
 
+class TransactionDetailOut(TransactionOut):
+    can_pay: bool
+
+
 class TransactionPage(BaseModel):
     items: list[TransactionOut]
     next_cursor: str | None = None

@@ -77,6 +77,67 @@ def test_pay_is_idempotent(client, db, parties):
     assert first == second
 
 
+def test_in_progress_payment_rejects_another_key_and_replays_after_verify(client, db, parties):
+    buyer, seller, _ = parties
+    stranger = make_user(db, Role.VEHICLE_OWNER)
+    tx = _payable_tx(db, buyer, seller)
+    path = "/api/v1/payments"
+    body = {"transaction_id": str(tx.id)}
+    headers = {**auth_headers(buyer), "Idempotency-Key": "original"}
+    first = client.post(path, json=body, headers=headers)
+    assert first.status_code == 200
+    verify_path = f"{path}/{first.json()['reference']}/verify"
+
+    other = client.post(path, json=body, headers={**headers, "Idempotency-Key": "other"})
+    assert other.status_code == 409
+    assert client.post(verify_path, headers=auth_headers(stranger)).status_code == 403
+    assert client.get(f"/api/v1/transactions/{tx.ref}", headers=headers).json()["paid_at"] is None
+
+    verified = client.post(verify_path, headers=headers)
+    assert verified.status_code == 200
+    assert verified.json()["transaction"]["paid_at"]
+    assert client.post(verify_path, headers=headers).json() == verified.json()
+    assert client.post(path, json=body, headers=headers).json() == first.json()
+
+
+def test_transaction_detail_receipt_and_dispute_are_scoped_to_parties(client, db, parties):
+    buyer, seller, _ = parties
+    stranger = make_user(db, Role.VEHICLE_OWNER)
+    tx = _payable_tx(db, buyer, seller)
+    detail = f"/api/v1/transactions/{tx.ref}"
+    buyer_headers, seller_headers = auth_headers(buyer), auth_headers(seller)
+    assert client.get(detail, headers=buyer_headers).json()["can_pay"]
+    assert not client.get(detail, headers=seller_headers).json()["can_pay"]
+    assert client.get(f"{detail}/receipt", headers=buyer_headers).status_code == 422
+    assert client.get(f"{detail}/dispute", headers=buyer_headers).json() is None
+
+    _pay(client, db, buyer, tx)
+    receipt = client.get(f"{detail}/receipt", headers=seller_headers)
+    assert receipt.status_code == 200
+    assert receipt.json()["net_paid_minor"] == tx.amount_minor
+    assert not client.get(detail, headers=buyer_headers).json()["can_pay"]
+
+    dispute = client.post(
+        f"/api/v1/transactions/{tx.id}/dispute",
+        headers=buyer_headers,
+        json={"reason": "Part did not match the listing"},
+    )
+    assert dispute.status_code == 201
+    dispute_id = dispute.json()["id"]
+    response = client.post(
+        f"/api/v1/disputes/{dispute_id}/messages",
+        headers=seller_headers,
+        json={"body": "I can supply the correct part."},
+    )
+    assert response.status_code == 201
+    thread = client.get(f"{detail}/dispute", headers=seller_headers).json()
+    assert thread["id"] == dispute_id
+    assert thread["messages"][-1]["body"] == "I can supply the correct part."
+    assert client.get(detail, headers=buyer_headers).json()["escrow_status"] == "frozen"
+    for suffix in ("", "/receipt", "/dispute"):
+        assert client.get(f"{detail}{suffix}", headers=auth_headers(stranger)).status_code == 403
+
+
 def test_pay_requires_idempotency_key(client, db, parties):
     buyer, seller, _ = parties
     tx = _payable_tx(db, buyer, seller)
