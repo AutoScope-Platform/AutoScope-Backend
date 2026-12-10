@@ -218,7 +218,7 @@ def payment_succeeded(db, p):
             tx.customer_id,
             "Payment received",
             f"We received your payment for {tx.ref}.",
-            {"transaction_id": str(tx.id)},
+            {"transaction_id": str(tx.id), "payment_reference": tx.ref},
             ("push", "email"),
         )
     ]
@@ -228,7 +228,7 @@ def payment_succeeded(db, p):
                 tx.provider_id,
                 "Payment held in escrow",
                 f"{tx.ref} is paid and held safely until the job is done.",
-                {"transaction_id": str(tx.id)},
+                {"transaction_id": str(tx.id), "payment_reference": tx.ref},
             )
         )
     return out
@@ -242,7 +242,7 @@ def escrow_released(db, p):
                 tx.provider_id,
                 "Funds released",
                 f"Earnings for {tx.ref} were added to your wallet.",
-                {"transaction_id": str(tx.id)},
+                {"transaction_id": str(tx.id), "payment_reference": tx.ref},
                 ("push", "email"),
             )
         ]
@@ -259,7 +259,7 @@ def escrow_refunded(db, p):
                 tx.customer_id,
                 "Refund issued",
                 f"Your payment for {tx.ref} is being refunded.",
-                {"transaction_id": str(tx.id)},
+                {"transaction_id": str(tx.id), "payment_reference": tx.ref},
                 ("push", "sms", "email"),
             )
         ]

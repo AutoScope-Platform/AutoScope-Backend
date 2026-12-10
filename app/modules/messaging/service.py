@@ -17,7 +17,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.db import utcnow
-from app.core.errors import BadRequest, NotFound, UnprocessableEntity
+from app.core.errors import BadRequest, Conflict, NotFound, UnprocessableEntity
 from app.core.events import publish
 from app.core.pagination import paginate_cursor
 from app.core.realtime import user_events
@@ -51,7 +51,7 @@ def other_party(thread: Thread, me: uuid.UUID) -> uuid.UUID:
     return thread.user_high_id if thread.user_low_id == me else thread.user_low_id
 
 
-def _get_thread(db: Session, thread_id: uuid.UUID, user: User) -> Thread:
+def get_thread(db: Session, thread_id: uuid.UUID, user: User) -> Thread:
     thread = db.get(Thread, thread_id)
     if thread is None or user.id not in (thread.user_low_id, thread.user_high_id):
         raise NotFound("Conversation not found", code="thread_not_found")
@@ -71,6 +71,12 @@ def _parties(
             raise UnprocessableEntity("No driver has accepted this job yet", code="no_provider")
         return {job.customer_id, job.provider_id}
     return None
+
+
+def _lock_client_id(db: Session, sender: User, client_id: str | None) -> None:
+    if client_id:
+        scope = f"chat-message:{sender.id}:{client_id}"
+        db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
 
 
 def start_thread(
@@ -107,6 +113,8 @@ def start_thread(
     if listing_id and db.get(Listing, listing_id) is None:
         raise NotFound("Listing not found", code="listing_not_found")
     low, high = _pair(sender.id, recipient_id)
+    scope = f"chat-thread:{low}:{high}:{listing_id}:{booking_id}:{job_id}"
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
     thread = db.scalar(
         select(Thread).where(
             Thread.user_low_id == low,
@@ -114,6 +122,13 @@ def start_thread(
             *_subject_filter(listing_id, booking_id, job_id),
         )
     )
+    _lock_client_id(db, sender, client_id)
+    if client_id and (earlier := _by_client_id(db, sender, client_id)):
+        if thread is None or earlier.thread_id != thread.id:
+            raise Conflict(
+                "This message ID belongs to another conversation", code="message_id_reused"
+            )
+        return thread, earlier
     if thread is None:
         thread = Thread(
             user_low_id=low, user_high_id=high, listing_id=listing_id, booking_id=booking_id,
@@ -153,7 +168,7 @@ def _add_message(
     nothing is stored, pushed or notified again.
     """
     if client_id and (earlier := _by_client_id(db, sender, client_id)):
-        return earlier
+        return _retry_message(earlier, thread)
     body = body.strip()
     if not body and attachment is None:
         raise BadRequest("A message cannot be empty", code="empty_message")
@@ -169,7 +184,7 @@ def _add_message(
         # The same retry arrived twice at once and the other request stored it first.
         db.rollback()
         if client_id and (earlier := _by_client_id(db, sender, client_id)):
-            return earlier
+            return _retry_message(earlier, thread)
         raise
     recipient_id = other_party(thread, sender.id)
     payload = message_payload(message)
@@ -183,6 +198,12 @@ def _add_message(
     return message
 
 
+def _retry_message(earlier: Message, thread: Thread) -> Message:
+    if earlier.thread_id != thread.id:
+        raise Conflict("This message ID belongs to another conversation", code="message_id_reused")
+    return earlier
+
+
 def _by_client_id(db: Session, sender: User, client_id: str) -> Message | None:
     return db.scalar(
         select(Message).where(Message.sender_id == sender.id, Message.client_id == client_id)
@@ -192,9 +213,9 @@ def _by_client_id(db: Session, sender: User, client_id: str) -> Message | None:
 def send_message(
     db: Session, sender: User, thread_id: uuid.UUID, body: str, client_id: str | None = None
 ) -> Message:
-    return _add_message(
-        db, _get_thread(db, thread_id, sender), sender, body=body, client_id=client_id
-    )
+    thread = get_thread(db, thread_id, sender)
+    _lock_client_id(db, sender, client_id)
+    return _add_message(db, thread, sender, body=body, client_id=client_id)
 
 
 def send_attachment(
@@ -207,14 +228,15 @@ def send_attachment(
     caption: str,
     client_id: str | None = None,
 ) -> Message:
-    thread = _get_thread(db, thread_id, sender)
+    thread = get_thread(db, thread_id, sender)
+    _lock_client_id(db, sender, client_id)
     if client_id and (earlier := _by_client_id(db, sender, client_id)):
-        return earlier  # do not store the file twice
+        return _retry_message(earlier, thread)
+    if not data or len(data) > ATTACHMENT_MAX:
+        raise BadRequest("Files must be up to 8 MB", code="file_too_large")
     content_type = checked_type(
         data, ATTACHMENT_TYPES, message="Send a JPEG, PNG, WebP or PDF", code="invalid_file_type"
     )
-    if not data or len(data) > ATTACHMENT_MAX:
-        raise BadRequest("Files must be under 8 MB", code="file_too_large")
     key = f"chat/{thread.id}/{uuid.uuid4().hex}{ATTACHMENT_TYPES[content_type]}"
     registry.get_storage().put(key, data, content_type)
     return _add_message(
@@ -234,6 +256,7 @@ def message_payload(message: Message) -> dict:
         "body": message.body,
         "attachment_name": message.attachment_name,
         "attachment_url": attachment_url(message),
+        "read": message.read_at is not None,
         "created_at": message.created_at.isoformat() if message.created_at else None,
     }
 
@@ -246,7 +269,7 @@ def list_messages(
     db: Session, user: User, thread_id: uuid.UUID, *, limit: int, cursor: str | None
 ) -> tuple[list[Message], str | None]:
     """Newest first (the app reverses for display); pass `next_cursor` for older messages."""
-    thread = _get_thread(db, thread_id, user)
+    thread = get_thread(db, thread_id, user)
     return paginate_cursor(
         db,
         select(Message).where(Message.thread_id == thread.id),
@@ -258,18 +281,22 @@ def list_messages(
 
 def mark_read(db: Session, user: User, thread_id: uuid.UUID) -> int:
     """Mark everything the other person sent as read. Returns how many changed."""
-    thread = _get_thread(db, thread_id, user)
+    thread = get_thread(db, thread_id, user)
+    read_at = utcnow()
     result = db.execute(
         update(Message)
         .where(
             Message.thread_id == thread.id, Message.sender_id != user.id, Message.read_at.is_(None)
         )
-        .values(read_at=utcnow())
+        .values(read_at=read_at)
     )
     db.commit()
     count = result.rowcount or 0
     if count:
-        hub.broadcast(other_party(thread, user.id), {"type": "read", "thread_id": str(thread.id)})
+        hub.broadcast(
+            other_party(thread, user.id),
+            {"type": "read", "thread_id": str(thread.id), "read_at": read_at.isoformat()},
+        )
     return count
 
 
@@ -292,9 +319,20 @@ def list_threads(
     ):  # fmt: skip
         if value is not None:
             stmt = stmt.where(column == value)
-    threads, next_cursor = paginate_cursor(db, stmt, Thread, limit=limit, cursor=cursor)
+    threads, next_cursor = paginate_cursor(
+        db,
+        stmt,
+        Thread,
+        limit=limit,
+        cursor=cursor,
+        order_at=func.coalesce(Thread.last_message_at, Thread.created_at),
+    )
+    return describe_threads(db, user, threads), next_cursor
+
+
+def describe_threads(db: Session, user: User, threads: list[Thread]) -> list[dict]:
     if not threads:
-        return [], next_cursor
+        return []
     unread = dict(
         db.execute(
             select(Message.thread_id, func.count())
@@ -337,7 +375,7 @@ def list_threads(
             or jobs.get(t.job_id),
         }
         for t in threads
-    ], next_cursor
+    ]
 
 
 def unread_total(db: Session, user: User) -> int:

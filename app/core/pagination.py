@@ -58,25 +58,38 @@ def _decode(cursor: str) -> tuple[datetime, uuid.UUID]:
 
 
 def paginate_cursor(
-    db: Session, stmt: Select, model: Any, *, limit: int = 20, cursor: str | None = None
+    db: Session,
+    stmt: Select,
+    model: Any,
+    *,
+    limit: int = 20,
+    cursor: str | None = None,
+    order_at: Any = None,
 ) -> tuple[list[Any], str | None]:
-    """Return (rows, next_cursor), newest first, ordered by (created_at, id)."""
+    """Return (rows, next_cursor), newest first, using creation time unless supplied."""
+    timestamp = model.created_at if order_at is None else order_at
     limit = max(1, min(limit, MAX_LIMIT))
     if cursor:
         created_at, row_id = _decode(cursor)
         stmt = stmt.where(
             or_(
-                model.created_at < created_at,
-                and_(model.created_at == created_at, model.id < row_id),
+                timestamp < created_at,
+                and_(timestamp == created_at, model.id < row_id),
             )
         )
-    stmt = stmt.order_by(model.created_at.desc(), model.id.desc()).limit(limit + 1)
-    rows = list(db.scalars(stmt))
+    stmt = stmt.order_by(timestamp.desc(), model.id.desc()).limit(limit + 1)
+    if order_at is None:
+        rows = list(db.scalars(stmt))
+        times = [row.created_at for row in rows]
+    else:
+        results = db.execute(stmt.add_columns(timestamp)).all()
+        rows = [row[0] for row in results]
+        times = [row[1] for row in results]
     next_cursor = None
     if len(rows) > limit:
         rows = rows[:limit]
         last = rows[-1]
-        next_cursor = _encode(last.created_at, last.id)
+        next_cursor = _encode(times[limit - 1], last.id)
     return rows, next_cursor
 
 

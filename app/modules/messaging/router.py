@@ -2,10 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import time
 import uuid
 
 import jwt
-from fastapi import APIRouter, Depends, File, Form, Query, UploadFile, WebSocket, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    Query,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
@@ -55,7 +68,7 @@ def _msg(m: Message, me: User) -> MessageOut:
     description="About a listing, a booking or a tow job (give one id), or nothing. For a "
     "booking or job, `recipient_id` can be left out: it is the other party. Send a "
     "`client_id` so retries never create duplicates.",
-    responses=error_responses(400, 404, 422, 429),
+    responses=error_responses(400, 404, 409, 422, 429),
     dependencies=SEND_LIMIT,
 )
 def start_thread(body: StartThreadIn, user: CurrentUser, db: Session = Depends(get_db)):
@@ -85,23 +98,23 @@ def list_threads(
         db, user, limit=limit, cursor=cursor, listing_id=listing_id, booking_id=booking_id,
         job_id=job_id,
     )  # fmt: skip
-    return ThreadPage(
-        items=[
-            ThreadOut(
-                id=r["thread"].id,
-                other=PersonOut(id=r["other"].id, name=r["other"].display_name),
-                listing_id=r["thread"].listing_id,
-                listing_title=r["listing_title"],
-                booking_id=r["thread"].booking_id,
-                job_id=r["thread"].job_id,
-                subject_title=r["subject_title"],
-                last_message_at=r["thread"].last_message_at,
-                last_message_preview=r["thread"].last_message_preview,
-                unread=r["unread"],
-            )
-            for r in rows
-        ],
-        next_cursor=next_cursor,
+    return ThreadPage(items=[_thread_out(row) for row in rows], next_cursor=next_cursor)
+
+
+def _thread_out(row: dict) -> ThreadOut:
+    thread = row["thread"]
+    other = row["other"]
+    return ThreadOut(
+        id=thread.id,
+        other=PersonOut(id=other.id, name=other.display_name),
+        listing_id=thread.listing_id,
+        listing_title=row["listing_title"],
+        booking_id=thread.booking_id,
+        job_id=thread.job_id,
+        subject_title=row["subject_title"],
+        last_message_at=thread.last_message_at,
+        last_message_preview=thread.last_message_preview,
+        unread=row["unread"],
     )
 
 
@@ -112,6 +125,17 @@ def list_threads(
 )
 def unread(user: CurrentUser, db: Session = Depends(get_db)) -> UnreadOut:
     return UnreadOut(unread=service.unread_total(db, user))
+
+
+@router.get(
+    "/threads/{thread_id}",
+    response_model=ThreadOut,
+    summary="One of my conversations",
+    responses=error_responses(404),
+)
+def thread(thread_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
+    item = service.get_thread(db, thread_id, user)
+    return _thread_out(service.describe_threads(db, user, [item])[0])
 
 
 @router.get(
@@ -136,7 +160,7 @@ def list_messages(
     response_model=MessageOut,
     status_code=status.HTTP_201_CREATED,
     summary="Send a message",
-    responses=error_responses(404, 429),
+    responses=error_responses(404, 409, 429),
     dependencies=SEND_LIMIT,
 )
 def send(thread_id: uuid.UUID, body: SendIn, user: CurrentUser, db: Session = Depends(get_db)):
@@ -148,7 +172,7 @@ def send(thread_id: uuid.UUID, body: SendIn, user: CurrentUser, db: Session = De
     response_model=MessageOut,
     status_code=status.HTTP_201_CREATED,
     summary="Send a photo or PDF (up to 8 MB)",
-    responses=error_responses(400, 404, 429),
+    responses=error_responses(400, 404, 409, 429),
     dependencies=SEND_LIMIT,
 )
 async def send_attachment(
@@ -165,7 +189,7 @@ async def send_attachment(
         thread_id,
         file.filename or "file",
         file.content_type or "",
-        await file.read(),
+        await file.read(service.ATTACHMENT_MAX + 1),
         caption,
         client_id,
     )
@@ -183,17 +207,19 @@ def mark_read(thread_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get
 
 
 # --- WebSocket ---------------------------------------------------------------------------
-def _user_for_token(token: str) -> uuid.UUID | None:
+def _user_for_token(token: str) -> tuple[uuid.UUID, float] | None:
     """Blocking helper (runs in a thread): the user id if the token is valid and active."""
     try:
-        user_id = uuid.UUID(decode_token(token, expected_type="access")["sub"])
-    except (jwt.PyJWTError, ValueError, KeyError):
+        claims = decode_token(token, expected_type="access")
+        user_id = uuid.UUID(claims["sub"])
+        expires = float(claims["exp"])
+    except (jwt.PyJWTError, ValueError, KeyError, TypeError):
         return None
     db = db_module.new_session()
     try:
         user = db.get(User, user_id)
         ok = user is not None and user.erased_at is None and user.status != AccountStatus.SUSPENDED
-        return user_id if ok else None
+        return (user_id, expires) if ok else None
     finally:
         db.close()
 
@@ -201,18 +227,38 @@ def _user_for_token(token: str) -> uuid.UUID | None:
 @router.websocket("/ws/events")
 @router.websocket("/ws/chat")
 async def chat(websocket: WebSocket, token: str = Query("")) -> None:
-    """Your live events. Connect with `?token=<access token>` (`/ws/chat` is the old name).
-
-    After `{"type": "ready"}` the server pushes:
-    * `{"type": "message", ...}` for every new message in any of your conversations,
-    * `{"type": "read", "thread_id": ...}` when the other person reads yours,
-    * `{"type": "notification", "kind": "order.paid", "title", "body", "data"}` for each
-      notification. Provider apps refresh their order/booking/job queue on these instead
-      of polling (refetch `/activity?as_provider=true` when `kind` concerns them).
-    Send messages with `POST /threads/{id}/messages` (the WebSocket is receive-only)."""
-    user_id = await run_in_threadpool(_user_for_token, token)
-    if user_id is None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+    """Authenticate in the first frame. Legacy clients may still send a query token."""
+    legacy = bool(token)
+    if not legacy:
+        await websocket.accept()
+        try:
+            async with asyncio.timeout(5):
+                frame = await websocket.receive_text()
+            payload = json.loads(frame) if len(frame) <= 8192 else None
+            if isinstance(payload, dict) and payload.get("type") == "auth":
+                token = payload.get("token", "")
+        except WebSocketDisconnect:
+            return
+        except (TimeoutError, ValueError):
+            token = ""
+    if not isinstance(token, str) or not token:
+        await websocket.close(code=4401)
         return
-    await websocket.accept()
-    await pump(websocket, service.hub, user_id, first={"type": "ready"})
+    session = await run_in_threadpool(_user_for_token, token)
+    if session is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION if legacy else 4401)
+        return
+    user_id, expires = session
+    if legacy:
+        await websocket.accept()
+    try:
+        async with asyncio.timeout(max(0, expires - time.time())):
+            await pump(
+                websocket,
+                service.hub,
+                user_id,
+                first={"type": "ready"},
+                heartbeat=None if legacy else 20,
+            )
+    except TimeoutError:
+        await websocket.close(code=4401)

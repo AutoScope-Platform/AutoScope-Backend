@@ -203,22 +203,26 @@ products, applications and policies, as given.
 
 - Conversations: `GET /threads`, badge `GET /threads/unread-count`, open or start one with
   `POST /threads` (it reuses an existing conversation about the same listing, booking or job).
+  To open a conversation by ID, fetch `GET /threads/{thread_id}`.
 - Messages: `GET /threads/{thread_id}/messages` (newest first, cursor),
   `POST /threads/{thread_id}/messages` with a `client_id` you generate. Resending with the same
   `client_id` never duplicates, so retry freely. Photos and PDFs go to
   `POST /threads/{thread_id}/attachments`. Mark as read with `POST /threads/{thread_id}/read`.
-- Notifications inbox: `GET /me/notifications`, `POST /me/notifications/read`.
+- Notifications inbox: `GET /me/notifications`, `GET /me/notifications/{notification_id}`,
+  and `POST /me/notifications/read`.
 - **Push:** after sign-in, `POST /me/devices` with the FCM token and platform. Call it again
   when the token refreshes. On sign-out, `DELETE /me/devices/{token}`.
-- **Live events (one socket for the whole app):** `wss://<host>/api/v1/ws/events?token=<access token>`.
+- **Live events (one socket for the whole app):** connect to `wss://<host>/api/v1/ws/events`
+  and send `{"type":"auth","token":"<access token>"}` as the first frame.
   After `{"type": "ready"}` you receive:
   - `{"type": "message", ...}` for a new message in any conversation,
   - `{"type": "read", "thread_id": ...}` when the other person reads yours,
   - `{"type": "notification", "kind": "order.paid", "title", "body", "data"}` for each
     notification. Provider apps refresh their queues on these instead of polling.
 
-  The socket only receives: send messages with the REST call. Reconnect with a fresh token
-  after `401`/close, with a growing delay (1 s, 2 s, 5 s, then every 30 s).
+  The server sends a heartbeat when idle. Send messages through REST. On close, reconnect
+  with a growing delay (1 s, 2 s, 5 s, then every 30 s). On close code `4401`, use the
+  shared REST token refresh before reconnecting.
 
 ## 12. Paying (orders, bookings, tows, insurance)
 

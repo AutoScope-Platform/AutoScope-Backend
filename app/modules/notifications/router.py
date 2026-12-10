@@ -13,6 +13,7 @@ from app.core.ratelimit import client_ip
 from app.modules.identity.deps import CurrentUser, require_admin
 from app.modules.identity.models import User
 from app.modules.notifications import service
+from app.modules.notifications.models import Notification
 from app.modules.notifications.schemas import (
     AnnouncementIn,
     AnnouncementOut,
@@ -37,16 +38,28 @@ def my_notifications(
     db: Session = Depends(get_db),
 ) -> NotificationPage:
     rows, next_cursor = service.list_notifications(db, user, limit=limit, cursor=cursor)
-    items = [
-        NotificationOut(
-            id=n.id, kind=n.kind, title=n.title, body=n.body, data=n.data,
-            read=n.read_at is not None, created_at=n.created_at,
-        )
-        for n in rows
-    ]  # fmt: skip
     return NotificationPage(
-        items=items, next_cursor=next_cursor, unread=service.unread_count(db, user)
+        items=[_notice_out(item) for item in rows],
+        next_cursor=next_cursor,
+        unread=service.unread_count(db, user),
     )
+
+
+def _notice_out(item: Notification) -> NotificationOut:
+    return NotificationOut(
+        id=item.id, kind=item.kind, title=item.title, body=item.body, data=item.data,
+        read=item.read_at is not None, created_at=item.created_at,
+    )  # fmt: skip
+
+
+@router.get(
+    "/me/notifications/{notification_id}",
+    response_model=NotificationOut,
+    summary="One of my notifications",
+    responses=error_responses(404),
+)
+def notification(notification_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
+    return _notice_out(service.get_notification(db, user, notification_id))
 
 
 @router.post(

@@ -120,7 +120,8 @@ def test_chat_message_is_push_only(client, db):
         json={"recipient_id": str(b.id), "message": "Hello!"},
         headers=auth_headers(a),
     )
-    assert _outbox("push")[0].subject == "Ada" and _outbox("push")[0].body == "Hello!"
+    assert _outbox("push")[0].subject == "AutoScope"
+    assert _outbox("push")[0].body == "You have a new update."
     assert client.get(f"{API}/me/notifications", headers=auth_headers(b)).json()["items"] == []
 
 

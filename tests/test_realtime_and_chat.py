@@ -277,3 +277,51 @@ def test_malformed_redis_messages_are_ignored():
     hub = Hub("t2")
     hub.on_redis_message(b"rt:t2:not-a-uuid", b"{}")
     hub.on_redis_message(f"rt:t2:{uuid.uuid4()}", b"not json")  # logged, not raised
+
+
+def test_first_frame_auth_and_thread_detail(client, db):
+    sender, recipient, outsider = make_user(db), make_user(db), make_user(db)
+    with client.websocket_connect(f"{API}/ws/events") as ws:
+        ws.send_json({"type": "auth", "token": create_token(recipient.id)})
+        assert ws.receive_json() == {"type": "ready"}
+        response = client.post(
+            f"{API}/threads",
+            json={"recipient_id": str(recipient.id), "message": "Hello", "client_id": "first"},
+            headers=auth_headers(sender),
+        )
+        assert response.status_code == 201
+        created = response.json()
+        assert ws.receive_json()["id"] == created["message"]["id"]
+
+    path = f"{API}/threads/{created['thread_id']}"
+    detail = client.get(path, headers=auth_headers(recipient))
+    assert detail.status_code == 200 and detail.json()["unread"] == 1
+    assert client.get(path, headers=auth_headers(outsider)).status_code == 404
+    conflict = client.post(
+        f"{API}/threads",
+        json={"recipient_id": str(outsider.id), "message": "Wrong chat", "client_id": "first"},
+        headers=auth_headers(sender),
+    )
+    assert conflict.status_code == 409 and conflict.json()["error"]["code"] == "message_id_reused"
+
+
+def test_notification_detail_is_private_and_push_carries_its_id(client, db, monkeypatch):
+    user, outsider = make_user(db), make_user(db)
+    sent = []
+    push = mock.MockPush()
+    monkeypatch.setattr(push, "send", lambda *args: sent.append(args))
+    monkeypatch.setattr(notifications.registry, "get_push", lambda: push)
+    client.post(
+        f"{API}/me/devices",
+        json={"token": "device-for-private-push", "platform": "ios"},
+        headers=auth_headers(user),
+    )
+    notice = notifications.Notice(user.id, "Private title", "Private contents")
+    pending = notifications.deliver(db, notice)
+    db.commit()
+    notifications.dispatch([pending])
+    ((_, title, body, data),) = sent
+    assert title == "AutoScope" and body == "You have a new update."
+    path = f"{API}/me/notifications/{data['notification_id']}"
+    assert client.get(path, headers=auth_headers(outsider)).status_code == 404
+    assert client.get(path, headers=auth_headers(user)).json()["body"] == "Private contents"

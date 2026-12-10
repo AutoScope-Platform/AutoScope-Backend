@@ -49,7 +49,9 @@ CHANNELS = ("push", "sms", "email")
 # ======================================================================================
 # Delivery
 # ======================================================================================
-def deliver(db: Session, notice: Notice, *, user: User | None = None) -> tuple[User, Notice] | None:
+def deliver(
+    db: Session, notice: Notice, *, user: User | None = None
+) -> tuple[User, Notice, uuid.UUID | None] | None:
     """Write one notice's inbox entry. Returns what still has to go out once the caller
     has committed (pass the results to `dispatch`), or None if nothing should be sent."""
     user = user or db.get(User, notice.user_id)
@@ -58,9 +60,11 @@ def deliver(db: Session, notice: Notice, *, user: User | None = None) -> tuple[U
     # A suspended person is only told about it (by e-mail); nothing else is sent.
     if user.status == AccountStatus.SUSPENDED and notice.channels != ("email",):
         return None
-    if notice.inbox:
+    notification_id = uuid.uuid4() if notice.inbox else None
+    if notification_id:
         db.add(
             Notification(
+                id=notification_id,
                 user_id=user.id,
                 kind=notice.data.get("kind", ""),
                 title=notice.title[:120],
@@ -68,20 +72,21 @@ def deliver(db: Session, notice: Notice, *, user: User | None = None) -> tuple[U
                 data=notice.data,
             )
         )
-    return user, notice
+    return user, notice, notification_id
 
 
-def dispatch(pending: list[tuple[User, Notice] | None]) -> None:
+def dispatch(pending: list[tuple[User, Notice, uuid.UUID | None] | None]) -> None:
     """After the commit: live event to the person's open apps, then push/SMS/e-mail."""
     for item in pending:
         if item is None:
             continue
-        user, notice = item
+        user, notice, notification_id = item
         if notice.inbox:
             user_events.broadcast(
                 user.id,
                 {
                     "type": "notification",
+                    "id": str(notification_id),
                     "kind": notice.data.get("kind", ""),
                     "title": notice.title,
                     "body": notice.body,
@@ -97,6 +102,7 @@ def dispatch(pending: list[tuple[User, Notice] | None]) -> None:
                     "body": notice.body,
                     "data": notice.data,
                     "channels": channels,
+                    "notification_id": str(notification_id) if notification_id else None,
                 }
             )
 
@@ -125,17 +131,27 @@ def send_now(payload: dict) -> None:
         if user.status == AccountStatus.SUSPENDED and channels != ("email",):
             return
         notice = Notice(user.id, payload["title"], payload["body"], payload["data"], channels)
-        _send_channels(db, user, notice)
+        _send_channels(db, user, notice, payload.get("notification_id"))
     finally:
         db.close()
 
 
-def _send_channels(db: Session, user: User, notice: Notice) -> None:
+def _send_channels(db: Session, user: User, notice: Notice, notification_id: str | None) -> None:
     if "push" in notice.channels:
         tokens = list(db.scalars(select(DeviceToken.token).where(DeviceToken.user_id == user.id)))
         if tokens:
+            push_data = {}
+            if notification_id:
+                push_data["notification_id"] = notification_id
+            elif notice.data.get("kind") == "message.sent" and notice.data.get("thread_id"):
+                push_data["thread_id"] = notice.data["thread_id"]
             _try(
-                lambda: registry.get_push().send(tokens, notice.title, notice.body, notice.data),
+                lambda: registry.get_push().send(
+                    tokens,
+                    "AutoScope",
+                    "You have a new update.",
+                    push_data,
+                ),
                 "push",
                 user,
             )
@@ -181,6 +197,13 @@ def on_event(event: Event) -> None:
 # ======================================================================================
 # Inbox
 # ======================================================================================
+def get_notification(db: Session, user: User, notification_id: uuid.UUID) -> Notification:
+    item = db.get(Notification, notification_id)
+    if item is None or item.user_id != user.id:
+        raise NotFound("Notification not found", code="notification_not_found")
+    return item
+
+
 def list_notifications(
     db: Session, user: User, *, limit: int, cursor: str | None
 ) -> tuple[list[Notification], str | None]:
