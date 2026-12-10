@@ -311,3 +311,31 @@ def test_mechanic_must_be_verified_and_strangers_see_nothing(client, db, setup):
     assert (
         client.post(f"{API}/bookings", json=body, headers=auth_headers(customer)).status_code == 404
     )
+
+
+def test_vehicle_service_date_uses_lagos_day(client, db, monkeypatch):
+    from datetime import UTC, datetime
+
+    from app.modules.catalog import service as catalog
+
+    monkeypatch.setattr(catalog, "utcnow", lambda: datetime(2026, 12, 10, 23, 30, tzinfo=UTC))
+    buyer = make_user(db, Role.VEHICLE_OWNER)
+    headers = auth_headers(buyer)
+    vehicle = client.post(
+        f"{API}/me/vehicles",
+        json={"make": "Toyota", "model": "Camry", "year": 2018},
+        headers=headers,
+    ).json()
+    path = f"{API}/me/vehicles/{vehicle['id']}/service-records"
+    assert (
+        client.post(
+            path, json={"done_on": "2026-12-11", "description": "Replaced filters"}, headers=headers
+        ).status_code
+        == 201
+    )
+    assert (
+        client.post(
+            path, json={"done_on": "2026-12-12", "description": "Future record"}, headers=headers
+        ).status_code
+        == 400
+    )

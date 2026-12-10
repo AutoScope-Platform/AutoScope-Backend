@@ -14,7 +14,8 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from datetime import date, datetime
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from geoalchemy2 import WKTElement
 from sqlalchemy import Float, Integer, cast, func, null, or_, select, update
@@ -141,7 +142,7 @@ def add_service_record(
     db: Session, vehicle: Vehicle, data: dict, *, commit: bool = True
 ) -> ServiceRecord:
     """Used by the owner (manual entry) and by the booking module (automatic entry)."""
-    if data["done_on"] > date.today():
+    if data["done_on"] > utcnow().astimezone(ZoneInfo("Africa/Lagos")).date():
         raise BadRequest("The service date cannot be in the future", code="invalid_date")
     record = ServiceRecord(vehicle_id=vehicle.id, **data)
     db.add(record)
