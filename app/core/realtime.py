@@ -150,26 +150,44 @@ class Hub:
 user_events = Hub("user")
 
 
-async def pump(websocket, hub: Hub, key: uuid.UUID, first: dict[str, Any] | None = None) -> None:
-    """Run one WebSocket connection: send `first`, then every broadcast for `key`, until the
-    client disconnects. Shared by tracking and chat so the loop is written (and fixed) once."""
+async def pump(
+    websocket,
+    hub: Hub,
+    key: uuid.UUID,
+    first: dict[str, Any] | None = None,
+    *,
+    heartbeat: float | None = None,
+) -> None:
+    """Send an initial snapshot and broadcasts until the watcher disconnects."""
     from starlette.websockets import WebSocketDisconnect  # noqa: PLC0415
 
     queue = hub.subscribe(key)
+    receiver = getter = None
     try:
         if first is not None:
             await websocket.send_json(first)
-        receiver = asyncio.create_task(websocket.receive_text())  # notices the client leaving
+        receiver = asyncio.create_task(websocket.receive_text())
+        getter = asyncio.create_task(queue.get())
         while True:
-            getter = asyncio.create_task(queue.get())
-            done, _ = await asyncio.wait({getter, receiver}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait(
+                {getter, receiver}, timeout=heartbeat, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                await websocket.send_json({"type": "heartbeat"})
             if receiver in done:
-                getter.cancel()
-                receiver.result()  # raises WebSocketDisconnect when the client closed
-                receiver = asyncio.create_task(websocket.receive_text())  # ignore chatter
+                receiver.result()
+                receiver = asyncio.create_task(websocket.receive_text())
             if getter in done:
                 await websocket.send_json(getter.result())
+                getter = asyncio.create_task(queue.get())
     except WebSocketDisconnect:
         pass
     finally:
         hub.unsubscribe(key, queue)
+        for task in (receiver, getter):
+            if task is None:
+                continue
+            if not task.done():
+                task.cancel()
+            elif not task.cancelled():
+                task.exception()

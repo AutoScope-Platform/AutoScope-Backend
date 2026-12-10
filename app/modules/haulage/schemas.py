@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, Field
 
 from app.modules.payments.models import EscrowStatus, TxStatus
 
@@ -28,6 +28,7 @@ class EstimateOut(BaseModel):
 
 
 class JobIn(BaseModel):
+    expected_fare_minor: int | None = Field(None, ge=0)
     pickup: PlaceIn
     drop: PlaceIn
     vehicle_id: uuid.UUID | None = Field(None, description="A vehicle in your garage.")
@@ -57,10 +58,21 @@ class JobOut(BaseModel):
     distance_km: float
     fare_minor: int
     created_at: datetime
+    pickup: PlaceIn | None = None
+    drop: PlaceIn | None = None
+    paid_at: datetime | None = None
+    provider_name: str | None = None
+    actions: list[str] = Field(default_factory=list)
+
+
+class JobPage(BaseModel):
+    items: list[JobOut]
+    next_cursor: str | None = None
 
 
 class PresenceIn(BaseModel):
     available: bool
+    mobile_lease: bool = False
     latitude: float = Field(ge=-90, le=90)
     longitude: float = Field(ge=-180, le=180)
 
@@ -70,6 +82,18 @@ class PresenceOut(BaseModel):
     latitude: float
     longitude: float
     updated_at: datetime
+    lease_expires_at: datetime | None = None
+
+
+class TrackingSessionOut(BaseModel):
+    token: str
+    expires_at: datetime
+
+
+class JobLocationIn(BaseModel):
+    latitude: float = Field(ge=-90, le=90)
+    longitude: float = Field(ge=-180, le=180)
+    observed_at: AwareDatetime
 
 
 class OfferOut(BaseModel):
@@ -99,6 +123,7 @@ class TrackingOut(BaseModel):
     provider_location: ProviderLocationOut | None
     remaining_km: float | None
     eta_minutes: int | None
+    status_at: datetime | None = None
 
 
 class SosJobOut(BaseModel):

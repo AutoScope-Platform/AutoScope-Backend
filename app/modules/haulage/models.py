@@ -41,6 +41,7 @@ class ProviderLocation(Base):
     longitude: Mapped[float] = mapped_column(Float)
     location: Mapped[Any] = mapped_column(Geography("POINT", srid=4326))  # PostGIS, for dispatch
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class HaulageJob(UUIDPrimaryKey, Timestamps, Base):
@@ -81,6 +82,7 @@ class HaulageJob(UUIDPrimaryKey, Timestamps, Base):
     last_lat: Mapped[float | None] = mapped_column(Float)
     last_lng: Mapped[float | None] = mapped_column(Float)
     last_location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    tracking_session_id: Mapped[uuid.UUID | None]
     accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     picked_up_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 

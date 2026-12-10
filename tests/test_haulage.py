@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-import pytest
+from datetime import timedelta
 
+import pytest
+from starlette.websockets import WebSocketDisconnect
+
+from app.core.db import utcnow
 from app.core.permissions import Role
+from app.core.security import create_token
 from app.modules.haulage import service
+from app.modules.haulage.models import ProviderLocation
 from app.modules.identity.models import KycStatus
 from tests.factories import auth_headers, make_user
 
@@ -176,8 +182,6 @@ def test_sos_board_priority_and_permissions(client, db, customer):
 
 
 def test_websocket_tracking(client, db, customer):
-    from app.core.security import create_token
-
     provider = _provider(client, db, 6.4300, 3.4200)
     job = _request(client, customer)
     _pay(client, customer, job)
@@ -200,3 +204,96 @@ def test_websocket_tracking(client, db, customer):
     with pytest.raises(Exception):  # noqa: B017,PT011 - connection is refused
         with client.websocket_connect(f"{url}?token={create_token(stranger.id)}"):
             pass
+
+
+def test_reviewed_tow_replays_and_new_tracking_socket_sees_dispatch(client, db, customer):
+    headers = {**auth_headers(customer), "Idempotency-Key": "reviewed-tow"}
+    body = {"pickup": VI, "drop": IKEJA, "expected_fare_minor": 1}
+    url = f"{API}/haulage/jobs"
+    assert client.post(url, json=body, headers=headers).status_code == 409
+    _, fare = service.estimate_fare(
+        db, (VI["latitude"], VI["longitude"]), (IKEJA["latitude"], IKEJA["longitude"]), False
+    )
+    body["expected_fare_minor"] = fare
+    result = client.post(url, json=body, headers=headers)
+    assert result.status_code == 201
+    job = result.json()
+    assert job["pickup"] == VI and job["drop"] == IKEJA
+    assert client.post(url, json=body, headers=headers).json() == job
+    assert len(client.get(url, headers=headers).json()["items"]) == 1
+
+    track = f"{API}/ws/jobs/{job['id']}/track"
+    with client.websocket_connect(track) as ws:
+        ws.send_json({"type": "auth", "token": create_token(customer.id)})
+        assert ws.receive_json()["status"] == "pending"
+        _pay(client, customer, job)
+        assert ws.receive_json()["status"] == "searching"
+
+    stranger = make_user(db, Role.VEHICLE_OWNER)
+    with client.websocket_connect(track) as ws:
+        ws.send_json({"type": "auth", "token": create_token(stranger.id)})
+        with pytest.raises(WebSocketDisconnect) as denied:
+            ws.receive_json()
+        assert denied.value.code == 4401
+    assert client.get(url, headers=auth_headers(stranger)).json()["items"] == []
+
+
+def test_background_updates_only_work_for_the_current_job_session(client, db, customer):
+    provider = _provider(client, db, 6.43, 3.42)
+    job = _request(client, customer)
+    _pay(client, customer, job)
+    offer = _offers(client, provider)[0]
+    client.post(f"{API}/haulage/offers/{offer['offer_id']}/accept", headers=auth_headers(provider))
+    url = f"{API}/haulage/jobs/{job['id']}"
+    session = f"{url}/tracking-session"
+    assert client.post(session, headers=auth_headers(customer)).status_code == 403
+    response = client.post(session, headers=auth_headers(provider))
+    assert response.status_code == 200
+    token = response.json()["token"]
+    scoped = {"Authorization": f"Bearer {token}"}
+    assert client.get(f"{url}/tracking", headers=scoped).status_code == 401
+    other = _request(client, customer)
+    update = {"latitude": 6.45, "longitude": 3.41, "observed_at": utcnow().isoformat()}
+    assert (
+        client.put(f"{url}/location", json=update, headers=auth_headers(provider)).status_code
+        == 401
+    )
+    assert (
+        client.put(
+            f"{API}/haulage/jobs/{other['id']}/location", json=update, headers=scoped
+        ).status_code
+        == 401
+    )
+    assert client.put(f"{url}/location", json=update, headers=scoped).status_code == 204
+    state = client.get(f"{url}/tracking", headers=auth_headers(customer)).json()
+    assert state["provider_location"]["latitude"] == pytest.approx(6.45)
+    update["latitude"] = 6.51
+    assert client.put(f"{url}/location", json=update, headers=scoped).status_code == 204
+    assert client.get(f"{url}/tracking", headers=auth_headers(customer)).json()[
+        "provider_location"
+    ]["latitude"] == pytest.approx(6.45)
+    assert client.delete(session, headers=auth_headers(provider)).status_code == 204
+    assert client.put(f"{url}/location", json=update, headers=scoped).status_code == 403
+
+    current = client.post(session, headers=auth_headers(provider)).json()["token"]
+    assert client.post(f"{url}/start", headers=auth_headers(provider)).status_code == 200
+    assert client.post(f"{url}/pickup", headers=auth_headers(provider)).status_code == 200
+    assert client.post(f"{url}/complete", headers=auth_headers(provider)).status_code == 200
+    assert (
+        client.put(
+            f"{url}/location", json=update, headers={"Authorization": f"Bearer {current}"}
+        ).status_code
+        == 403
+    )
+
+
+def test_expired_mobile_presence_is_ineligible_for_dispatch(client, db, customer):
+    provider = _provider(client, db, 6.43, 3.42)
+    route = f"{API}/me/haulage/presence"
+    value = {"available": True, "latitude": 6.43, "longitude": 3.42, "mobile_lease": True}
+    assert client.put(route, json=value, headers=auth_headers(provider)).json()["lease_expires_at"]
+    db.get(ProviderLocation, provider.id).lease_expires_at = utcnow() - timedelta(seconds=1)
+    db.commit()
+
+    _pay(client, customer, _request(client, customer))
+    assert _offers(client, provider) == []

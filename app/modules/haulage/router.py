@@ -2,36 +2,46 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import time
 import uuid
 
 import jwt
-from fastapi import APIRouter, Depends, Query, WebSocket, status
+from fastapi import APIRouter, Depends, Header, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
 from app.core.db import get_db
-from app.core.errors import error_responses
+from app.core.errors import Unauthorized, error_responses
+from app.core.idempotency import run_idempotent
 from app.core.permissions import Capability
 from app.core.realtime import pump
 from app.core.security import decode_token
 from app.modules.haulage import service
-from app.modules.haulage.models import HaulageJob
+from app.modules.haulage.models import HaulageJob, ProviderLocation
 from app.modules.haulage.schemas import (
     CancelIn,
     EstimateOut,
     JobIn,
+    JobLocationIn,
     JobOut,
+    JobPage,
     OfferOut,
+    PlaceIn,
     PresenceIn,
     PresenceOut,
     SosJobOut,
     TrackingOut,
+    TrackingSessionOut,
     VehicleClass,
 )
 from app.modules.identity.deps import CurrentUser, require_admin, require_capability
 from app.modules.identity.models import AccountStatus, User
 from app.modules.payments import service as payments
+from app.modules.payments.models import EscrowStatus, TxStatus
 
 router = APIRouter(tags=["Haulage"])
 
@@ -39,15 +49,36 @@ Customer = Depends(require_capability(Capability.PURCHASE))
 Provider = Depends(require_capability(Capability.OFFER_HAULAGE))
 
 
-def _out(db: Session, job: HaulageJob, tx=None) -> JobOut:
+def _out(db: Session, job: HaulageJob, user: User, tx=None) -> JobOut:
     tx = tx or payments.get_transaction(db, job.transaction_id)
+    provider = db.get(User, job.provider_id) if job.provider_id else None
+    actions = []
+    if job.customer_id == user.id:
+        if payments.can_pay(tx, user):
+            actions.append("pay")
+        if tx.status in service.CANCELLABLE and (
+            (tx.paid_at is None and not payments.payment_in_progress(db, tx.id))
+            or tx.escrow_status == EscrowStatus.HELD
+        ):
+            actions.append("cancel")
+    if job.provider_id == user.id:
+        action = {
+            TxStatus.CONFIRMED: "start",
+            TxStatus.EN_ROUTE: "pickup",
+            TxStatus.IN_TRANSIT: "complete",
+        }.get(tx.status)
+        if action:
+            actions.extend([action, "share_location"])
     return JobOut(
         id=job.id, transaction_id=tx.id, ref=tx.ref, status=tx.status, escrow_status=tx.escrow_status,
         is_sos=job.is_sos, payment_due=tx.payment_due, customer_id=job.customer_id,
         provider_id=job.provider_id, vehicle_description=job.vehicle_description,
-        vehicle_class=job.vehicle_class,
-        pickup_address=job.pickup_address, drop_address=job.drop_address,
-        distance_km=job.distance_km, fare_minor=job.fare_minor, created_at=job.created_at,
+        vehicle_class=job.vehicle_class, pickup_address=job.pickup_address,
+        drop_address=job.drop_address, distance_km=job.distance_km, fare_minor=job.fare_minor,
+        created_at=job.created_at, paid_at=tx.paid_at,
+        pickup=PlaceIn(latitude=job.pickup_lat, longitude=job.pickup_lng, address=job.pickup_address),
+        drop=PlaceIn(latitude=job.drop_lat, longitude=job.drop_lng, address=job.drop_address),
+        provider_name=provider.display_name if provider else None, actions=actions,
     )  # fmt: skip
 
 
@@ -83,15 +114,45 @@ def estimate(
     "dispatch to nearby providers starts when payment succeeds.",
     responses=error_responses(404, 422),
 )
-def request_job(body: JobIn, user: User = Customer, db: Session = Depends(get_db)):
-    job = service.request_job(
-        db, user,
-        pickup=(body.pickup.latitude, body.pickup.longitude, body.pickup.address),
-        drop=(body.drop.latitude, body.drop.longitude, body.drop.address),
-        vehicle_id=body.vehicle_id, vehicle_description=body.vehicle_description,
-        notes=body.notes, sos=body.sos, vehicle_class=body.vehicle_class,
-    )  # fmt: skip
-    return _out(db, job)
+def request_job(
+    body: JobIn,
+    user: User = Customer,
+    db: Session = Depends(get_db),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+):
+    def operation() -> dict:
+        job = service.request_job(
+            db, user,
+            pickup=(body.pickup.latitude, body.pickup.longitude, body.pickup.address),
+            drop=(body.drop.latitude, body.drop.longitude, body.drop.address),
+            vehicle_id=body.vehicle_id, vehicle_description=body.vehicle_description,
+            notes=body.notes, sos=body.sos, vehicle_class=body.vehicle_class,
+            expected_fare_minor=body.expected_fare_minor,
+        )  # fmt: skip
+        return _out(db, job, user).model_dump(mode="json")
+
+    if idempotency_key is None:
+        result = operation()
+        db.commit()
+        return result
+    service.lock_scope(db, f"tow-request:{user.id}:{idempotency_key}")
+    return run_idempotent(
+        db, user.id, idempotency_key, "tow-request", body.model_dump(mode="json"), operation
+    )
+
+
+@router.get("/haulage/jobs", response_model=JobPage, summary="My tows or assigned jobs")
+def jobs(
+    user: CurrentUser,
+    as_provider: bool = False,
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
+    db: Session = Depends(get_db),
+) -> JobPage:
+    rows, next_cursor = service.list_jobs(
+        db, user, as_provider=as_provider, limit=limit, cursor=cursor
+    )
+    return JobPage(items=[_out(db, job, user) for job in rows], next_cursor=next_cursor)
 
 
 @router.get(
@@ -102,7 +163,7 @@ def request_job(body: JobIn, user: User = Customer, db: Session = Depends(get_db
 )
 def get_job(job_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
     job, tx = service.get_job(db, job_id, user)
-    return _out(db, job, tx)
+    return _out(db, job, user, tx)
 
 
 @router.get(
@@ -123,10 +184,15 @@ def tracking(job_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)
     responses=error_responses(404, 422),
 )
 def cancel(job_id: uuid.UUID, body: CancelIn, user: User = Customer, db: Session = Depends(get_db)):
-    return _out(db, service.cancel_job(db, user, job_id, body.reason))
+    return _out(db, service.cancel_job(db, user, job_id, body.reason), user)
 
 
 # --- Provider ----------------------------------------------------------------------------
+@router.get("/me/haulage/presence", response_model=PresenceOut | None)
+def my_presence(user: User = Provider, db: Session = Depends(get_db)):
+    return db.get(ProviderLocation, user.id)
+
+
 @router.put(
     "/me/haulage/presence",
     response_model=PresenceOut,
@@ -136,7 +202,12 @@ def cancel(job_id: uuid.UUID, body: CancelIn, user: User = Customer, db: Session
 )
 def presence(body: PresenceIn, user: User = Provider, db: Session = Depends(get_db)):
     return service.set_presence(
-        db, user, available=body.available, latitude=body.latitude, longitude=body.longitude
+        db,
+        user,
+        available=body.available,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        mobile_lease=body.mobile_lease,
     )
 
 
@@ -163,7 +234,7 @@ def offers(user: User = Provider, db: Session = Depends(get_db)) -> list[OfferOu
     responses=error_responses(404, 409, 422),
 )
 def accept(offer_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)):
-    return _out(db, service.accept_offer(db, user, offer_id))
+    return _out(db, service.accept_offer(db, user, offer_id), user)
 
 
 @router.post(
@@ -183,7 +254,7 @@ def decline(offer_id: uuid.UUID, user: User = Provider, db: Session = Depends(ge
     responses=error_responses(404, 422),
 )
 def start(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)):
-    return _out(db, service.start_trip(db, user, job_id))
+    return _out(db, service.start_trip(db, user, job_id), user)
 
 
 @router.post(
@@ -193,7 +264,7 @@ def start(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db
     responses=error_responses(404, 422),
 )
 def pickup(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)):
-    return _out(db, service.pick_up(db, user, job_id))
+    return _out(db, service.pick_up(db, user, job_id), user)
 
 
 @router.post(
@@ -203,7 +274,47 @@ def pickup(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_d
     responses=error_responses(404, 422),
 )
 def complete(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)):
-    return _out(db, service.complete_job(db, user, job_id))
+    return _out(db, service.complete_job(db, user, job_id), user)
+
+
+@router.post("/haulage/jobs/{job_id}/tracking-session", response_model=TrackingSessionOut)
+def issue_tracking_session(job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)):
+    token, expires_at = service.issue_tracking_session(db, user, job_id)
+    return TrackingSessionOut(token=token, expires_at=expires_at)
+
+
+@router.delete("/haulage/jobs/{job_id}/tracking-session", status_code=204)
+def revoke_tracking_session(
+    job_id: uuid.UUID, user: User = Provider, db: Session = Depends(get_db)
+) -> None:
+    service.revoke_tracking_session(db, user, job_id)
+
+
+tracking_bearer = HTTPBearer(auto_error=False)
+
+
+@router.put("/haulage/jobs/{job_id}/location", status_code=204)
+def report_location(
+    job_id: uuid.UUID,
+    body: JobLocationIn,
+    auth: HTTPAuthorizationCredentials | None = Depends(tracking_bearer),
+    db: Session = Depends(get_db),
+) -> None:
+    try:
+        if auth is None:
+            raise ValueError
+        claims = decode_token(auth.credentials, expected_type="tow_location")
+        if claims.get("job") != str(job_id):
+            raise ValueError
+        provider = uuid.UUID(claims["sub"])
+        session = uuid.UUID(claims["tracking_session"])
+    except (jwt.PyJWTError, ValueError, KeyError) as exc:
+        raise Unauthorized(
+            "Location session expired or invalid", code="tracking_session_invalid"
+        ) from exc
+    service.update_job_location(
+        db, job_id, provider, session, body.latitude, body.longitude, body.observed_at
+    )
 
 
 # --- Admin -------------------------------------------------------------------------------
@@ -219,10 +330,12 @@ def sos_board(db: Session = Depends(get_db)):
 
 
 # --- WebSocket ---------------------------------------------------------------------------
-def _authorise_watcher(job_id: uuid.UUID, token: str) -> dict | None:
+def _authorise_watcher(job_id: uuid.UUID, token: str) -> tuple[dict, float] | None:
     """Blocking helper (runs in a thread): the token's user may watch the job -> snapshot."""
     try:
-        user_id = uuid.UUID(decode_token(token, expected_type="access")["sub"])
+        claims = decode_token(token, expected_type="access")
+        user_id = uuid.UUID(claims["sub"])
+        expires = float(claims["exp"])
     except (jwt.PyJWTError, ValueError, KeyError):
         return None
     db = db_module.new_session()
@@ -232,22 +345,41 @@ def _authorise_watcher(job_id: uuid.UUID, token: str) -> dict | None:
             return None
         if not service.user_may_watch(db, job_id, user):
             return None
-        return service.tracking_payload(db, db.get(HaulageJob, job_id))
+        return service.tracking_payload(db, db.get(HaulageJob, job_id)), expires
     finally:
         db.close()
 
 
 @router.websocket("/ws/jobs/{job_id}/track")
 async def track(websocket: WebSocket, job_id: uuid.UUID, token: str = Query("")) -> None:
-    """Live tracking. Connect with `?token=<access token>`. The server sends the current
-    state at once, then a message whenever the status or provider position changes.
-
-    Browsers cannot set headers on WebSockets, which is why the token goes in the query string.
-    Messages have the same shape as `GET /haulage/jobs/{id}/tracking`.
-    """
-    snapshot = await run_in_threadpool(_authorise_watcher, job_id, token)
-    if snapshot is None:
-        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+    """Authenticate in the first frame. Accept the legacy query token during rollout."""
+    legacy = bool(token)
+    if not legacy:
+        await websocket.accept()
+        try:
+            async with asyncio.timeout(5):
+                frame = await websocket.receive_text()
+            payload = json.loads(frame) if len(frame) <= 8192 else None
+            if isinstance(payload, dict) and payload.get("type") == "auth":
+                token = payload.get("token", "")
+        except WebSocketDisconnect:
+            return
+        except (TimeoutError, ValueError):
+            token = ""
+    if not isinstance(token, str) or not token:
+        await websocket.close(code=4401)
         return
-    await websocket.accept()
-    await pump(websocket, service.hub, job_id, first=snapshot)
+    authorised = await run_in_threadpool(_authorise_watcher, job_id, token)
+    if authorised is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION if legacy else 4401)
+        return
+    snapshot, expires = authorised
+    if legacy:
+        await websocket.accept()
+    try:
+        async with asyncio.timeout(max(0, expires - time.time())):
+            await pump(
+                websocket, service.hub, job_id, first=snapshot, heartbeat=None if legacy else 20
+            )
+    except TimeoutError:
+        await websocket.close(code=4401)

@@ -14,18 +14,20 @@ more providers and cost more.
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 from geoalchemy2 import WKTElement
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.core import db as db_module
 from app.core.db import utcnow
-from app.core.errors import Conflict, NotFound, UnprocessableEntity
+from app.core.errors import Conflict, Forbidden, NotFound, UnprocessableEntity
 from app.core.events import Event, publish, subscribe
+from app.core.pagination import paginate_cursor
 from app.core.permissions import ADMIN_ROLES, Role
 from app.core.realtime import Hub
+from app.core.security import create_token
 from app.modules.catalog import service as catalog
 from app.modules.haulage.models import (
     HaulageJob,
@@ -33,9 +35,15 @@ from app.modules.haulage.models import (
     OfferStatus,
     ProviderLocation,
 )
-from app.modules.identity.models import KycStatus, User, UserRole
+from app.modules.identity.models import AccountStatus, KycStatus, User, UserRole
 from app.modules.payments import service as payments
-from app.modules.payments.models import FINAL_STATUSES, Transaction, TransactionKind, TxStatus
+from app.modules.payments.models import (
+    FINAL_STATUSES,
+    EscrowStatus,
+    Transaction,
+    TransactionKind,
+    TxStatus,
+)
 
 # Live tracking connections, keyed by job id (see app/core/realtime.py).
 hub = Hub("tracking")
@@ -58,6 +66,10 @@ AVERAGE_SPEED_KMH = 30  # city traffic, used for ETAs
 RADIUS_KM, SOS_RADIUS_KM = 10, 25  # first search radius; it grows with each round
 OFFERS_PER_ROUND, SOS_OFFERS_PER_ROUND = 5, 10
 OFFER_TTL = timedelta(minutes=2)
+PRESENCE_LEASE = timedelta(seconds=90)
+TRACKING_TOKEN_MINUTES = 240
+ETA_FRESH_FOR = timedelta(seconds=60)
+CANCELLABLE = (TxStatus.PENDING, TxStatus.SEARCHING, TxStatus.CONFIRMED, TxStatus.EN_ROUTE)
 LOCATION_FRESH_FOR = timedelta(minutes=30)  # ignore providers whose app went quiet
 MAX_ROUNDS = 4
 ACTIVE_STATUSES = (TxStatus.CONFIRMED, TxStatus.EN_ROUTE, TxStatus.IN_TRANSIT)
@@ -92,21 +104,42 @@ def estimate_fare(
 # ======================================================================================
 # Provider presence
 # ======================================================================================
+def lock_scope(db: Session, scope: str) -> None:
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
+
+
+def _lock_provider(db: Session, provider_id: uuid.UUID) -> None:
+    lock_scope(db, f"tow-provider:{provider_id}")
+
+
 def set_presence(
-    db: Session, provider: User, *, available: bool, latitude: float, longitude: float
+    db: Session,
+    provider: User,
+    *,
+    available: bool,
+    latitude: float,
+    longitude: float,
+    mobile_lease: bool = False,
 ) -> ProviderLocation:
     """Go online/offline and report a position. Called repeatedly by the provider's app."""
+    _lock_provider(db, provider.id)
     row = db.get(ProviderLocation, provider.id) or ProviderLocation(user_id=provider.id)
     row.available, row.latitude, row.longitude = available, latitude, longitude
     row.location = WKTElement(f"POINT({longitude} {latitude})", srid=4326)
     row.updated_at = utcnow()
+    row.lease_expires_at = row.updated_at + PRESENCE_LEASE if mobile_lease else None
     db.add(row)
     # If they are on a trip, the customer sees the movement.
     job = _active_job_of(db, provider.id)
+    tracked = False
     if job:
-        job.last_lat, job.last_lng, job.last_location_at = latitude, longitude, row.updated_at
+        job, tx = _locked_job(db, job.id)
+        # New clients use the job-scoped endpoint while background tracking is active.
+        if tx.status in ACTIVE_STATUSES and job.tracking_session_id is None:
+            job.last_lat, job.last_lng, job.last_location_at = latitude, longitude, row.updated_at
+            tracked = True
     db.commit()
-    if job:
+    if tracked:
         hub.broadcast(job.id, tracking_payload(db, job))
     return row
 
@@ -133,6 +166,7 @@ def request_job(
     notes: str | None,
     sos: bool,
     vehicle_class: str = "car",
+    expected_fare_minor: int | None = None,
 ) -> HaulageJob:
     """Create a job and its transaction. The customer then pays the fare (`POST /payments`);
     dispatch starts when the payment succeeds."""
@@ -142,6 +176,8 @@ def request_job(
             vehicle_description or f"{vehicle.year} {vehicle.make} {vehicle.model}"
         )
     km, fare = estimate_fare(db, pickup[:2], drop[:2], sos, vehicle_class)
+    if expected_fare_minor is not None and fare != expected_fare_minor:
+        raise Conflict("The fare changed. Review the current estimate.", code="fare_changed")
     tx = payments.create_transaction(
         db,
         kind=TransactionKind.HAULAGE_JOB,
@@ -170,7 +206,7 @@ def request_job(
         fare_minor=fare,
     )
     db.add(job)
-    db.commit()
+    db.flush()
     return job
 
 
@@ -184,14 +220,16 @@ def _on_payment_succeeded(event: Event) -> None:
         return
     db = db_module.new_session()  # looked up at call time so tests can swap it
     try:
-        tx = db.get(Transaction, uuid.UUID(event.payload["transaction_id"]))
-        job = (
-            db.scalar(select(HaulageJob).where(HaulageJob.transaction_id == tx.id)) if tx else None
-        )
-        if job and tx.status == TxStatus.PENDING:
+        tx_id = uuid.UUID(event.payload["transaction_id"])
+        job_id = db.scalar(select(HaulageJob.id).where(HaulageJob.transaction_id == tx_id))
+        if job_id is None:
+            return
+        job, tx = _locked_job(db, job_id)
+        if tx.status == TxStatus.PENDING:
             tx.status = TxStatus.SEARCHING
             dispatch(db, job)
             db.commit()
+            hub.broadcast(job.id, tracking_payload(db, job))
             publish(
                 "job.searching",
                 job_id=str(job.id),
@@ -225,6 +263,10 @@ def dispatch(db: Session, job: HaulageJob) -> int:
             User.kyc_status == KycStatus.APPROVED,
             ProviderLocation.available.is_(True),
             ProviderLocation.updated_at >= utcnow() - LOCATION_FRESH_FOR,
+            or_(
+                ProviderLocation.lease_expires_at.is_(None),
+                ProviderLocation.lease_expires_at > utcnow(),
+            ),
             func.ST_DWithin(ProviderLocation.location, point, radius_km * 1000),
             ProviderLocation.user_id.not_in(busy),
             ProviderLocation.user_id.not_in(already_offered),
@@ -298,9 +340,10 @@ def _my_offer(db: Session, provider: User, offer_id: uuid.UUID) -> JobOffer:
 
 def accept_offer(db: Session, provider: User, offer_id: uuid.UUID) -> HaulageJob:
     """First provider to accept gets the job; the job row lock makes that race safe."""
+    _lock_provider(db, provider.id)
     offer = _my_offer(db, provider, offer_id)
-    job = db.scalar(select(HaulageJob).where(HaulageJob.id == offer.job_id).with_for_update())
-    tx = payments.get_transaction(db, job.transaction_id, lock=True)
+    job, tx = _locked_job(db, offer.job_id)
+    db.refresh(offer)
     if offer.status != OfferStatus.PENDING or offer.expires_at <= utcnow():
         raise UnprocessableEntity("This offer has expired", code="offer_expired")
     if job.provider_id is not None or tx.status != TxStatus.SEARCHING:
@@ -308,16 +351,22 @@ def accept_offer(db: Session, provider: User, offer_id: uuid.UUID) -> HaulageJob
     if _active_job_of(db, provider.id):
         raise UnprocessableEntity("Finish your current job first", code="busy")
 
+    location = db.get(ProviderLocation, provider.id)
+    if (
+        location is not None
+        and location.lease_expires_at is not None
+        and (not location.available or location.lease_expires_at <= utcnow())
+    ):
+        raise UnprocessableEntity("Go online before accepting an offer", code="presence_expired")
     job.provider_id, job.accepted_at = provider.id, utcnow()
     tx.provider_id, tx.status = provider.id, TxStatus.CONFIRMED
     for other in db.scalars(select(JobOffer).where(JobOffer.job_id == job.id)):
         other.status = OfferStatus.ACCEPTED if other.id == offer.id else OfferStatus.EXPIRED
-    location = db.get(ProviderLocation, provider.id)
     if location:
         job.last_lat, job.last_lng, job.last_location_at = (
             location.latitude,
             location.longitude,
-            utcnow(),
+            location.updated_at,
         )
     db.commit()
     publish(
@@ -337,11 +386,78 @@ def decline_offer(db: Session, provider: User, offer_id: uuid.UUID) -> None:
         db.commit()
 
 
-def _provider_job(db: Session, provider: User, job_id: uuid.UUID) -> tuple[HaulageJob, Transaction]:
-    job = db.get(HaulageJob, job_id)
-    if job is None or job.provider_id != provider.id:
+def _locked_job(db: Session, job_id: uuid.UUID) -> tuple[HaulageJob, Transaction]:
+    job = db.scalar(
+        select(HaulageJob)
+        .where(HaulageJob.id == job_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if job is None:
         raise NotFound("Job not found", code="job_not_found")
     return job, payments.get_transaction(db, job.transaction_id, lock=True)
+
+
+def _provider_job(db: Session, provider: User, job_id: uuid.UUID) -> tuple[HaulageJob, Transaction]:
+    job, tx = _locked_job(db, job_id)
+    if job.provider_id != provider.id:
+        raise NotFound("Job not found", code="job_not_found")
+    return job, tx
+
+
+def issue_tracking_session(db: Session, provider: User, job_id: uuid.UUID) -> tuple[str, datetime]:
+    job, tx = _provider_job(db, provider, job_id)
+    _need(tx, *ACTIVE_STATUSES)
+    session_id = uuid.uuid4()
+    job.tracking_session_id = session_id
+    expires = utcnow() + timedelta(minutes=TRACKING_TOKEN_MINUTES)
+    token = create_token(
+        provider.id,
+        token_type="tow_location",
+        minutes=TRACKING_TOKEN_MINUTES,
+        extra={"job": str(job.id), "tracking_session": str(session_id)},
+    )
+    db.commit()
+    return token, expires
+
+
+def revoke_tracking_session(db: Session, provider: User, job_id: uuid.UUID) -> None:
+    job, _ = _provider_job(db, provider, job_id)
+    job.tracking_session_id = None
+    db.commit()
+
+
+def update_job_location(
+    db: Session,
+    job_id: uuid.UUID,
+    provider_id: uuid.UUID,
+    session_id: uuid.UUID,
+    latitude: float,
+    longitude: float,
+    at: datetime,
+) -> None:
+    job, tx = _locked_job(db, job_id)
+    provider = db.get(User, provider_id)
+    if (
+        job.provider_id != provider_id
+        or job.tracking_session_id != session_id
+        or provider is None
+        or provider.status != AccountStatus.ACTIVE
+        or provider.erased_at
+        or not provider.has_role(Role.HAULAGE_PROVIDER)
+        or tx.status not in ACTIVE_STATUSES
+    ):
+        raise Forbidden(
+            "Location sharing is unavailable for this job", code="tracking_session_ended"
+        )
+    now = utcnow()
+    if at > now + timedelta(seconds=30):
+        raise UnprocessableEntity("Location time is in the future", code="invalid_location_time")
+    if at < now - timedelta(minutes=5) or (job.last_location_at and at <= job.last_location_at):
+        return
+    job.last_lat, job.last_lng, job.last_location_at = latitude, longitude, at
+    db.commit()
+    hub.broadcast(job.id, tracking_payload(db, job))
 
 
 def _need(tx: Transaction, *statuses: TxStatus) -> None:
@@ -379,6 +495,7 @@ def complete_job(db: Session, provider: User, job_id: uuid.UUID) -> HaulageJob:
     job, tx = _provider_job(db, provider, job_id)
     _need(tx, TxStatus.IN_TRANSIT)
     payments.mark_completed(db, tx, TxStatus.COMPLETED)
+    job.tracking_session_id = None
     db.commit()
     publish("job.completed", job_id=str(job.id), customer_id=str(job.customer_id), ref=tx.ref)
     hub.broadcast(job.id, tracking_payload(db, job))
@@ -390,11 +507,15 @@ def complete_job(db: Session, provider: User, job_id: uuid.UUID) -> HaulageJob:
 # ======================================================================================
 def cancel_job(db: Session, customer: User, job_id: uuid.UUID, reason: str | None) -> HaulageJob:
     """Cancel up to pickup. Paid jobs are refunded in full."""
-    job = db.get(HaulageJob, job_id)
-    if job is None or job.customer_id != customer.id:
+    job, tx = _locked_job(db, job_id)
+    if job.customer_id != customer.id:
         raise NotFound("Job not found", code="job_not_found")
-    tx = payments.get_transaction(db, job.transaction_id, lock=True)
-    _need(tx, TxStatus.PENDING, TxStatus.SEARCHING, TxStatus.CONFIRMED, TxStatus.EN_ROUTE)
+    _need(tx, *CANCELLABLE)
+    if tx.escrow_status == EscrowStatus.FROZEN:
+        raise Conflict("This job has an open dispute", code="dispute_open")
+    if tx.paid_at is None and payments.payment_in_progress(db, tx.id):
+        raise Conflict("Check the existing payment before cancelling", code="payment_in_progress")
+    job.tracking_session_id = None
     payments.cancel_and_refund(db, tx, reason=reason or "Job cancelled")
     for offer in db.scalars(
         select(JobOffer).where(JobOffer.job_id == job.id, JobOffer.status == OfferStatus.PENDING)
@@ -410,6 +531,15 @@ def cancel_job(db: Session, customer: User, job_id: uuid.UUID, reason: str | Non
 # ======================================================================================
 # Reading and tracking
 # ======================================================================================
+def list_jobs(
+    db: Session, user: User, *, as_provider: bool, limit: int, cursor: str | None
+) -> tuple[list[HaulageJob], str | None]:
+    participant = HaulageJob.provider_id if as_provider else HaulageJob.customer_id
+    return paginate_cursor(
+        db, select(HaulageJob).where(participant == user.id), HaulageJob, limit=limit, cursor=cursor
+    )
+
+
 def get_job(db: Session, job_id: uuid.UUID, viewer: User) -> tuple[HaulageJob, Transaction]:
     job = db.get(HaulageJob, job_id)
     if job is None or not (
@@ -428,7 +558,7 @@ def tracking_payload(db: Session, job: HaulageJob) -> dict:
     elif tx.status == TxStatus.IN_TRANSIT:
         target = (job.drop_lat, job.drop_lng)
     remaining_km = eta_minutes = None
-    if target and job.last_lat is not None:
+    if target and job.last_location_at and utcnow() - job.last_location_at <= ETA_FRESH_FOR:
         metres = (
             db.scalar(select(func.ST_Distance(_point(job.last_lat, job.last_lng), _point(*target))))
             or 0
@@ -438,6 +568,7 @@ def tracking_payload(db: Session, job: HaulageJob) -> dict:
     return {
         "job_id": str(job.id),
         "status": tx.status.value,
+        "status_at": tx.updated_at.isoformat(),
         "provider_location": (
             {
                 "latitude": job.last_lat,

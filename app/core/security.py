@@ -23,7 +23,7 @@ from app.core.config import get_settings
 from app.core.db import utcnow
 
 _hasher = PasswordHasher()
-TokenType = Literal["access", "challenge"]
+TokenType = Literal["access", "challenge", "tow_location"]
 
 
 # --- Passwords ---------------------------------------------------------------------
