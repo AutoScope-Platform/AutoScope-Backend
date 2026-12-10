@@ -118,6 +118,70 @@ def test_booking_validations(client, db, setup):
     assert naive.status_code == 422
 
 
+def test_booking_request_replays_and_private_lists_show_actions(client, db, setup):
+    customer, mechanic, service = setup
+    stranger = make_user(db, Role.VEHICLE_OWNER)
+    headers = {**auth_headers(customer), "Idempotency-Key": "fixed-booking"}
+    body = {
+        "listing_id": service["id"],
+        "scheduled_for": next_weekday(2, 9).isoformat(),
+        "expected_price_minor": 20_000_00,
+    }
+    assert client.post(f"{API}/bookings", json=body, headers=headers).status_code == 409
+    body["expected_price_minor"] = 25_000_00
+    first = client.post(f"{API}/bookings", json=body, headers=headers)
+    assert first.status_code == 201
+    booking = first.json()
+    assert client.post(f"{API}/bookings", json=body, headers=headers).json() == booking
+    assert len(client.get(f"{API}/bookings", headers=headers).json()["items"]) == 1
+    stranger_headers = auth_headers(stranger)
+    assert client.get(f"{API}/bookings", headers=stranger_headers).json()["items"] == []
+    path = f"{API}/bookings/{booking['id']}"
+    assert client.get(f"{path}/invoice", headers=stranger_headers).status_code == 404
+    assert client.post(f"{path}/cancel", json={}, headers=stranger_headers).status_code == 404
+    mechanic_headers = auth_headers(mechanic)
+    jobs = client.get(f"{API}/bookings?as_mechanic=true", headers=mechanic_headers).json()["items"]
+    assert jobs[0]["id"] == booking["id"] and "accept" in jobs[0]["actions"]
+    payment = client.get(f"{API}/transactions/{booking['ref']}", headers=headers).json()
+    assert payment["booking_id"] == booking["id"] and not payment["can_pay"]
+
+
+def test_revised_appointment_must_be_reviewed_and_can_be_taken(client, db, setup):
+    customer, mechanic, service = setup
+    booking = _book(client, customer, service, next_weekday(2, 9)).json()
+    path = f"{API}/bookings/{booking['id']}"
+    mechanic_headers = auth_headers(mechanic)
+    initial = next_weekday(2, 12).isoformat()
+    revised = next_weekday(2, 14).isoformat()
+    for proposed in (initial, revised):
+        assert (
+            client.put(
+                f"{path}/proposed-time", json={"scheduled_for": proposed}, headers=mechanic_headers
+            ).status_code
+            == 200
+        )
+    headers = auth_headers(customer)
+    assert (
+        client.post(
+            f"{path}/proposed-time/answer",
+            json={"accept": True, "expected_time": initial},
+            headers=headers,
+        ).status_code
+        == 409
+    )
+    other = make_user(db, Role.VEHICLE_OWNER)
+    assert _book(client, other, service, next_weekday(2, 14)).status_code == 201
+    assert (
+        client.post(
+            f"{path}/proposed-time/answer",
+            json={"accept": True, "expected_time": revised},
+            headers=headers,
+        ).status_code
+        == 409
+    )
+    assert client.get(path, headers=headers).json()["status"] == "requested"
+
+
 def test_fixed_price_flow_adds_service_history(client, db, setup):
     customer, mechanic, service = setup
     vehicle = client.post(
@@ -185,8 +249,16 @@ def test_quote_flow(client, db, setup):
         headers=auth_headers(mechanic),
     ).json()
     assert revised["amount_minor"] == 32_000_00 and len(revised["lines"]) == 1
+    stale = client.post(
+        f"{path}/quote/answer",
+        json={"accept": True, "expected_quote": quoted["quote_revision"]},
+        headers=auth_headers(customer),
+    )
+    assert stale.status_code == 409
     answer = client.post(
-        f"{path}/quote/answer", json={"accept": True}, headers=auth_headers(customer)
+        f"{path}/quote/answer",
+        json={"accept": True, "expected_quote": revised["quote_revision"]},
+        headers=auth_headers(customer),
     ).json()
     assert answer["status"] == "confirmed" and answer["payment_due"] is True
     _pay(client, customer, answer)

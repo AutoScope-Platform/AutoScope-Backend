@@ -19,6 +19,7 @@ from app.core.errors import Forbidden, error_responses
 from app.core.idempotency import run_idempotent
 from app.core.permissions import ADMIN_ROLES, Capability
 from app.core.ratelimit import client_ip
+from app.modules.booking.models import Booking
 from app.modules.identity.deps import (
     CurrentUser,
     require_admin,
@@ -165,11 +166,17 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
     tx = service.get_transaction_by_ref(db, reference)
     if not service.can_view(tx, user):
         raise Forbidden("This is not your transaction", code="forbidden")
-    order_id = db.scalar(select(Order.id).where(Order.transaction_id == tx.id))
+    order_id = None
+    booking_id = None
+    if tx.kind == TransactionKind.SERVICE_BOOKING:
+        booking_id = db.scalar(select(Booking.id).where(Booking.transaction_id == tx.id))
+    elif tx.kind in (TransactionKind.PARTS_ORDER, TransactionKind.VEHICLE_SALE):
+        order_id = db.scalar(select(Order.id).where(Order.transaction_id == tx.id))
     return TransactionDetailOut(
         **TransactionOut.model_validate(tx).model_dump(),
         can_pay=service.can_pay(tx, user),
         order_id=order_id,
+        booking_id=booking_id,
     )
 
 

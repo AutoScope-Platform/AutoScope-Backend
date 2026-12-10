@@ -39,6 +39,7 @@ class BookingIn(BaseModel):
     scheduled_for: datetime = Field(description="Start time, with a timezone offset.")
     description: str = Field("", max_length=2000, examples=["Brakes squeal when stopping"])
     quote_requested: bool = False
+    expected_price_minor: int | None = Field(None, ge=0)
 
     @model_validator(mode="after")
     def _needs_target(self) -> BookingIn:
@@ -65,8 +66,13 @@ class ReasonIn(BaseModel):
     reason: str | None = Field(None, max_length=300)
 
 
+class CancelBookingIn(ReasonIn):
+    expected_fee_minor: int | None = Field(None, ge=0)
+
+
 class QuoteAnswerIn(BaseModel):
     accept: bool
+    expected_quote: str | None = Field(None, max_length=64)
 
 
 class ProposeTimeIn(BaseModel):
@@ -84,6 +90,7 @@ class ProposeTimeIn(BaseModel):
 
 class TimeAnswerIn(BaseModel):
     accept: bool
+    expected_time: datetime | None = None
 
 
 class LineOut(BaseModel):
@@ -108,9 +115,15 @@ class BookingOut(BaseModel):
     escrow_status: EscrowStatus
     amount_minor: int
     payment_due: bool
+    paid_at: datetime | None = None
+    customer_name: str | None = None
+    mechanic_name: str | None = None
+    quote_revision: str | None = None
+    actions: list[str] = Field(default_factory=list)
     customer_id: uuid.UUID
     mechanic_id: uuid.UUID
     vehicle_id: uuid.UUID | None
+    vehicle_label: str | None = None
     service_title: str
     description: str
     scheduled_for: datetime
@@ -127,6 +140,11 @@ class BookingOut(BaseModel):
     )
     lines: list[LineOut]
     created_at: datetime
+
+
+class BookingPage(BaseModel):
+    items: list[BookingOut]
+    next_cursor: str | None = None
 
 
 class InvoiceOut(BaseModel):

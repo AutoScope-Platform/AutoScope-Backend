@@ -5,11 +5,12 @@ from __future__ import annotations
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
 from app.core.errors import error_responses
+from app.core.idempotency import run_idempotent
 from app.core.permissions import Capability
 from app.modules.booking import service
 from app.modules.booking.models import Booking
@@ -17,6 +18,8 @@ from app.modules.booking.schemas import (
     AvailabilityIn,
     BookingIn,
     BookingOut,
+    BookingPage,
+    CancelBookingIn,
     CancellationTermsOut,
     InvoiceOut,
     LineOut,
@@ -28,10 +31,11 @@ from app.modules.booking.schemas import (
     TimeAnswerIn,
     WindowOut,
 )
+from app.modules.catalog.models import Vehicle
 from app.modules.identity.deps import CurrentUser, require_capability
 from app.modules.identity.models import User
 from app.modules.payments import service as payments
-from app.modules.payments.models import TxStatus
+from app.modules.payments.models import EscrowStatus, TxStatus
 
 CANCELLABLE = (
     TxStatus.REQUESTED,
@@ -46,13 +50,46 @@ Customer = Depends(require_capability(Capability.PURCHASE))
 Mechanic = Depends(require_capability(Capability.OFFER_SERVICES))
 
 
-def _out(db: Session, booking: Booking, tx=None) -> BookingOut:
+def _out(db: Session, booking: Booking, user: User, tx=None) -> BookingOut:
     tx = tx or payments.get_transaction(db, booking.transaction_id)
+    customer = db.get(User, booking.customer_id)
+    mechanic = db.get(User, booking.mechanic_id)
+    vehicle = db.get(Vehicle, booking.vehicle_id) if booking.vehicle_id else None
+    actions = []
+    participant = user.id in (booking.customer_id, booking.mechanic_id)
+    if participant and tx.status in CANCELLABLE:
+        if tx.paid_at is None and not payments.payment_in_progress(db, tx.id):
+            actions.append("cancel")
+        elif tx.escrow_status == EscrowStatus.HELD:
+            actions.append("cancel")
+    if user.id == booking.customer_id:
+        if tx.status == TxStatus.QUOTE_SENT:
+            actions.append("answer_quote")
+        if booking.proposed_for and tx.status in service.RESCHEDULABLE:
+            actions.append("answer_time")
+        if payments.can_pay(tx, user):
+            actions.append("pay")
+    if user.id == booking.mechanic_id:
+        if tx.status == TxStatus.REQUESTED:
+            actions.append("accept")
+        if tx.status in (TxStatus.REQUESTED, TxStatus.QUOTE_REQUESTED):
+            actions.append("decline")
+        if tx.status in (TxStatus.QUOTE_REQUESTED, TxStatus.QUOTE_SENT):
+            actions.append("quote")
+        if tx.status in service.RESCHEDULABLE:
+            actions.append("propose_time")
+        if tx.status == TxStatus.CONFIRMED and tx.paid_at is not None:
+            actions.append("start")
+        if tx.status == TxStatus.IN_PROGRESS:
+            actions.append("complete")
     return BookingOut(
         id=booking.id, transaction_id=tx.id, ref=tx.ref, status=tx.status,
         escrow_status=tx.escrow_status, amount_minor=tx.amount_minor, payment_due=tx.payment_due,
+        paid_at=tx.paid_at, customer_name=customer.display_name, mechanic_name=mechanic.display_name,
+        actions=actions, quote_revision=service.quote_revision(booking, tx) if tx.status == TxStatus.QUOTE_SENT else None,
         customer_id=booking.customer_id, mechanic_id=booking.mechanic_id,
         vehicle_id=booking.vehicle_id, service_title=booking.service_title,
+        vehicle_label=f"{vehicle.year} {vehicle.make} {vehicle.model}" if vehicle and not vehicle.deleted_at else None,
         description=booking.description, scheduled_for=booking.scheduled_for,
         duration_minutes=booking.duration_minutes, quote_requested=booking.quote_requested,
         quote_note=booking.quote_note, decline_reason=booking.decline_reason,
@@ -111,9 +148,45 @@ def slots(
     summary="Request a booking (fixed price) or a quote",
     responses=error_responses(400, 404, 409, 422),
 )
-def request_booking(body: BookingIn, user: User = Customer, db: Session = Depends(get_db)):
-    booking = service.request_booking(db, user, **body.model_dump())
-    return _out(db, booking)
+def request_booking(
+    body: BookingIn,
+    user: User = Customer,
+    db: Session = Depends(get_db),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
+):
+    created = False
+
+    def operation() -> dict:
+        nonlocal created
+        booking = service.request_booking(db, user, **body.model_dump())
+        created = True
+        return _out(db, booking, user).model_dump(mode="json")
+
+    if idempotency_key is None:
+        result = operation()
+        db.commit()
+    else:
+        service.lock_booking_scope(db, f"booking-request:{user.id}:{idempotency_key}")
+        result = run_idempotent(
+            db, user.id, idempotency_key, "booking-request", body.model_dump(mode="json"), operation
+        )
+    if created:
+        service.publish_booking_requested(result["id"], result["mechanic_id"], result["ref"])
+    return result
+
+
+@router.get("/bookings", response_model=BookingPage, summary="My bookings or mechanic jobs")
+def bookings(
+    user: CurrentUser,
+    as_mechanic: bool = False,
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
+    db: Session = Depends(get_db),
+) -> BookingPage:
+    rows, next_cursor = service.list_bookings(
+        db, user, as_mechanic=as_mechanic, limit=limit, cursor=cursor
+    )
+    return BookingPage(items=[_out(db, row, user) for row in rows], next_cursor=next_cursor)
 
 
 @router.get(
@@ -124,7 +197,7 @@ def request_booking(body: BookingIn, user: User = Customer, db: Session = Depend
 )
 def get_booking(booking_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
     booking, tx = service.get_booking(db, booking_id, user)
-    return _out(db, booking, tx)
+    return _out(db, booking, user, tx)
 
 
 @router.get(
@@ -161,7 +234,9 @@ def invoice(booking_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_
 def answer_quote(
     booking_id: uuid.UUID, body: QuoteAnswerIn, user: CurrentUser, db: Session = Depends(get_db)
 ):
-    return _out(db, service.answer_quote(db, user, booking_id, body.accept))
+    return _out(
+        db, service.answer_quote(db, user, booking_id, body.accept, body.expected_quote), user
+    )
 
 
 @router.post(
@@ -175,7 +250,11 @@ def answer_quote(
 def answer_time(
     booking_id: uuid.UUID, body: TimeAnswerIn, user: CurrentUser, db: Session = Depends(get_db)
 ):
-    return _out(db, service.answer_proposed_time(db, user, booking_id, body.accept))
+    return _out(
+        db,
+        service.answer_proposed_time(db, user, booking_id, body.accept, body.expected_time),
+        user,
+    )
 
 
 @router.post(
@@ -184,8 +263,12 @@ def answer_time(
     summary="Cancel before the work starts (paid bookings are refunded)",
     responses=error_responses(404, 422),
 )
-def cancel(booking_id: uuid.UUID, body: ReasonIn, user: CurrentUser, db: Session = Depends(get_db)):
-    return _out(db, service.cancel_booking(db, user, booking_id, body.reason))
+def cancel(
+    booking_id: uuid.UUID, body: CancelBookingIn, user: CurrentUser, db: Session = Depends(get_db)
+):
+    return _out(
+        db, service.cancel_booking(db, user, booking_id, body.reason, body.expected_fee_minor), user
+    )
 
 
 # --- Mechanic ----------------------------------------------------------------------------
@@ -196,7 +279,7 @@ def cancel(booking_id: uuid.UUID, body: ReasonIn, user: CurrentUser, db: Session
     responses=error_responses(404, 409, 422),
 )
 def accept(booking_id: uuid.UUID, user: User = Mechanic, db: Session = Depends(get_db)):
-    return _out(db, service.accept_booking(db, user, booking_id))
+    return _out(db, service.accept_booking(db, user, booking_id), user)
 
 
 @router.post(
@@ -208,7 +291,7 @@ def accept(booking_id: uuid.UUID, user: User = Mechanic, db: Session = Depends(g
 def decline(
     booking_id: uuid.UUID, body: ReasonIn, user: User = Mechanic, db: Session = Depends(get_db)
 ):
-    return _out(db, service.decline_booking(db, user, booking_id, body.reason))
+    return _out(db, service.decline_booking(db, user, booking_id, body.reason), user)
 
 
 @router.put(
@@ -222,7 +305,7 @@ def decline(
 def propose_time(
     booking_id: uuid.UUID, body: ProposeTimeIn, user: User = Mechanic, db: Session = Depends(get_db)
 ):
-    return _out(db, service.propose_time(db, user, booking_id, body.scheduled_for, body.note))
+    return _out(db, service.propose_time(db, user, booking_id, body.scheduled_for, body.note), user)
 
 
 @router.put(
@@ -237,6 +320,7 @@ def send_quote(
     return _out(
         db,
         service.send_quote(db, user, booking_id, [x.model_dump() for x in body.lines], body.note),
+        user,
     )
 
 
@@ -247,7 +331,7 @@ def send_quote(
     responses=error_responses(404, 422),
 )
 def start(booking_id: uuid.UUID, user: User = Mechanic, db: Session = Depends(get_db)):
-    return _out(db, service.start_work(db, user, booking_id))
+    return _out(db, service.start_work(db, user, booking_id), user)
 
 
 @router.post(
@@ -257,4 +341,4 @@ def start(booking_id: uuid.UUID, user: User = Mechanic, db: Session = Depends(ge
     responses=error_responses(404, 422),
 )
 def complete(booking_id: uuid.UUID, user: User = Mechanic, db: Session = Depends(get_db)):
-    return _out(db, service.complete_work(db, user, booking_id))
+    return _out(db, service.complete_work(db, user, booking_id), user)

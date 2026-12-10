@@ -244,8 +244,16 @@ def test_late_cancellation_keeps_the_fee_for_the_mechanic(client, db, workshop):
     # Changing the policy after payment does not change this booking.
     client.put(f"{API}/me/cancellation-policy", headers=auth_headers(mechanic), json={})
 
+    stale = client.post(
+        f"{API}/bookings/{booking['id']}/cancel",
+        json={"expected_fee_minor": 0},
+        headers=auth_headers(customer),
+    )
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "fee_changed"
     r = client.post(
-        f"{API}/bookings/{booking['id']}/cancel", json={}, headers=auth_headers(customer)
+        f"{API}/bookings/{booking['id']}/cancel",
+        json={"expected_fee_minor": 4_000_00},
+        headers=auth_headers(customer),
     )
     assert r.status_code == 200 and r.json()["status"] == "cancelled"
     assert r.json()["escrow_status"] == EscrowStatus.RELEASED

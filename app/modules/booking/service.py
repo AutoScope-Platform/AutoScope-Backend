@@ -17,22 +17,25 @@ money is held in escrow until the work is completed and the dispute window has p
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import UTC, date, datetime, time, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.db import utcnow
 from app.core.errors import BadRequest, Conflict, NotFound, UnprocessableEntity
 from app.core.events import publish
+from app.core.pagination import paginate_cursor
 from app.core.permissions import ADMIN_ROLES, Role
 from app.modules.booking.models import Booking, BookingLine, MechanicAvailability
 from app.modules.catalog import service as catalog
-from app.modules.catalog.models import Listing, ListingStatus, ListingType
+from app.modules.catalog.models import Listing, ListingStatus, ListingType, Vehicle
 from app.modules.identity.models import KycStatus, User
 from app.modules.payments import service as payments
-from app.modules.payments.models import Transaction, TransactionKind, TxStatus
+from app.modules.payments.models import EscrowStatus, Transaction, TransactionKind, TxStatus
 
 # Nigeria has no daylight saving, so a fixed UTC+1 offset is always right.
 LAGOS = timezone(timedelta(hours=1))
@@ -48,6 +51,14 @@ RESCHEDULABLE = (
 )
 
 
+def lock_booking_scope(db: Session, scope: str) -> None:
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
+
+
+def _lock_mechanic(db: Session, mechanic_id: uuid.UUID) -> None:
+    lock_booking_scope(db, f"mechanic-calendar:{mechanic_id}")
+
+
 # ======================================================================================
 # Availability
 # ======================================================================================
@@ -55,9 +66,18 @@ def set_availability(
     db: Session, mechanic: User, windows: list[dict]
 ) -> list[MechanicAvailability]:
     """Replace the mechanic's weekly working hours."""
-    for w in windows:
+    _lock_mechanic(db, mechanic.id)
+    previous = None
+    for w in sorted(windows, key=lambda row: (row["weekday"], row["start_minute"])):
         if not 0 <= w["weekday"] <= 6 or not 0 <= w["start_minute"] < w["end_minute"] <= 1440:
             raise BadRequest("Invalid working hours", code="invalid_hours")
+        if (
+            previous
+            and w["weekday"] == previous["weekday"]
+            and w["start_minute"] < previous["end_minute"]
+        ):
+            raise BadRequest("Working hours overlap", code="invalid_hours")
+        previous = w
     for row in db.scalars(
         select(MechanicAvailability).where(MechanicAvailability.mechanic_id == mechanic.id)
     ):
@@ -126,7 +146,7 @@ def free_slots(db: Session, mechanic_id: uuid.UUID, day: date, minutes: int = 60
             if start > now and not _overlaps(db, mechanic_id, start, minutes):
                 slots.append(start.astimezone(UTC))
             minute += SLOT_STEP_MINUTES
-    return sorted(slots)
+    return sorted(set(slots))
 
 
 # ======================================================================================
@@ -166,12 +186,13 @@ def request_booking(
     scheduled_for: datetime,
     description: str,
     quote_requested: bool,
+    expected_price_minor: int | None = None,
 ) -> Booking:
     """Ask a mechanic for a slot. Give a `listing_id` (a service with a price) or a
     `mechanic_id` plus `quote_requested` to ask for a quote."""
     listing = None
     if listing_id:
-        listing = db.get(Listing, listing_id)
+        listing = db.get(Listing, listing_id, with_for_update={"read": True})
         if (
             listing is None
             or listing.type != ListingType.MECHANIC_SERVICE
@@ -187,8 +208,20 @@ def request_booking(
     if vehicle_id:
         catalog.get_vehicle(db, customer, vehicle_id)  # must be in the customer's garage
     quote = quote_requested or listing is None
-    minutes = int((listing.attributes or {}).get("duration_minutes", 60)) if listing else 60
+    if (
+        not quote
+        and expected_price_minor is not None
+        and listing.price_minor != expected_price_minor
+    ):
+        raise Conflict("The service price changed. Review the current price.", code="price_changed")
+    try:
+        minutes = int((listing.attributes or {}).get("duration_minutes", 60)) if listing else 60
+    except (ValueError, TypeError):
+        minutes = 60
+    if not 15 <= minutes <= 480:
+        minutes = 60
 
+    _lock_mechanic(db, mechanic.id)
     _check_time(db, mechanic.id, scheduled_for, minutes)
 
     tx = payments.create_transaction(
@@ -213,16 +246,35 @@ def request_booking(
         quote_requested=quote,
     )
     db.add(booking)
-    db.commit()
-    publish(
-        "booking.requested", booking_id=str(booking.id), mechanic_id=str(mechanic.id), ref=tx.ref
-    )
+    db.flush()
     return booking
+
+
+def publish_booking_requested(booking_id: str, mechanic_id: str, reference: str) -> None:
+    publish("booking.requested", booking_id=booking_id, mechanic_id=mechanic_id, ref=reference)
 
 
 # ======================================================================================
 # Reading
 # ======================================================================================
+def list_bookings(
+    db: Session, user: User, *, as_mechanic: bool, limit: int, cursor: str | None
+) -> tuple[list[Booking], str | None]:
+    participant = Booking.mechanic_id if as_mechanic else Booking.customer_id
+    return paginate_cursor(
+        db, select(Booking).where(participant == user.id), Booking, limit=limit, cursor=cursor
+    )
+
+
+def quote_revision(booking: Booking, tx: Transaction) -> str:
+    quote = [
+        tx.amount_minor,
+        booking.quote_note,
+        [(line.description, line.amount_minor) for line in booking.lines],
+    ]
+    return hashlib.sha256(json.dumps(quote).encode()).hexdigest()
+
+
 def get_booking(db: Session, booking_id: uuid.UUID, viewer: User) -> tuple[Booking, Transaction]:
     booking = db.get(Booking, booking_id)
     if booking is None or not (
@@ -232,26 +284,32 @@ def get_booking(db: Session, booking_id: uuid.UUID, viewer: User) -> tuple[Booki
     return booking, payments.get_transaction(db, booking.transaction_id)
 
 
-def _locked(db: Session, booking_id: uuid.UUID) -> tuple[Booking, Transaction]:
+def _locked(
+    db: Session, booking_id: uuid.UUID, *, calendar: bool = False
+) -> tuple[Booking, Transaction]:
     booking = db.get(Booking, booking_id)
     if booking is None:
         raise NotFound("Booking not found", code="booking_not_found")
-    return booking, payments.get_transaction(db, booking.transaction_id, lock=True)
+    if calendar:
+        _lock_mechanic(db, booking.mechanic_id)
+    tx = payments.get_transaction(db, booking.transaction_id, lock=True)
+    db.refresh(booking)
+    return booking, tx
 
 
 def _mechanic_booking(
-    db: Session, mechanic: User, booking_id: uuid.UUID
+    db: Session, mechanic: User, booking_id: uuid.UUID, *, calendar: bool = False
 ) -> tuple[Booking, Transaction]:
-    booking, tx = _locked(db, booking_id)
+    booking, tx = _locked(db, booking_id, calendar=calendar)
     if booking.mechanic_id != mechanic.id:
         raise NotFound("Booking not found", code="booking_not_found")
     return booking, tx
 
 
 def _customer_booking(
-    db: Session, customer: User, booking_id: uuid.UUID
+    db: Session, customer: User, booking_id: uuid.UUID, *, calendar: bool = False
 ) -> tuple[Booking, Transaction]:
-    booking, tx = _locked(db, booking_id)
+    booking, tx = _locked(db, booking_id, calendar=calendar)
     if booking.customer_id != customer.id:
         raise NotFound("Booking not found", code="booking_not_found")
     return booking, tx
@@ -270,12 +328,9 @@ def _need(tx: Transaction, *statuses: TxStatus) -> None:
 # ======================================================================================
 def accept_booking(db: Session, mechanic: User, booking_id: uuid.UUID) -> Booking:
     """Accept a fixed-price request. The customer is then asked to pay."""
-    booking, tx = _mechanic_booking(db, mechanic, booking_id)
+    booking, tx = _mechanic_booking(db, mechanic, booking_id, calendar=True)
     _need(tx, TxStatus.REQUESTED)
-    if _overlaps(
-        db, mechanic.id, booking.scheduled_for, booking.duration_minutes, ignore=booking.id
-    ):
-        raise Conflict("You have another booking at that time", code="slot_taken")
+    _check_time(db, mechanic.id, booking.scheduled_for, booking.duration_minutes, ignore=booking.id)
     tx.status = TxStatus.CONFIRMED
     booking.proposed_for = booking.proposal_note = None  # the original time stands
     payments.request_payment(db, tx)
@@ -377,9 +432,8 @@ def complete_work(db: Session, mechanic: User, booking_id: uuid.UUID) -> Booking
     booking, tx = _mechanic_booking(db, mechanic, booking_id)
     _need(tx, TxStatus.IN_PROGRESS)
     payments.mark_completed(db, tx, TxStatus.COMPLETED)
-    if booking.vehicle_id:
-        customer = db.get(User, booking.customer_id)
-        vehicle = catalog.get_vehicle(db, customer, booking.vehicle_id)
+    vehicle = db.get(Vehicle, booking.vehicle_id) if booking.vehicle_id else None
+    if vehicle is not None and not vehicle.deleted_at and vehicle.owner_id == booking.customer_id:
         catalog.add_service_record(
             db,
             vehicle,
@@ -405,18 +459,25 @@ def complete_work(db: Session, mechanic: User, booking_id: uuid.UUID) -> Booking
 # ======================================================================================
 # Customer actions
 # ======================================================================================
-def answer_quote(db: Session, customer: User, booking_id: uuid.UUID, accept: bool) -> Booking:
-    booking, tx = _customer_booking(db, customer, booking_id)
+def answer_quote(
+    db: Session,
+    customer: User,
+    booking_id: uuid.UUID,
+    accept: bool,
+    expected_quote: str | None = None,
+) -> Booking:
+    booking, tx = _customer_booking(db, customer, booking_id, calendar=accept)
     _need(tx, TxStatus.QUOTE_SENT)
+    if expected_quote is not None and expected_quote != quote_revision(booking, tx):
+        raise Conflict("The quote changed. Review the revised quote.", code="quote_changed")
     if accept:
-        if _overlaps(
+        _check_time(
             db,
             booking.mechanic_id,
             booking.scheduled_for,
             booking.duration_minutes,
             ignore=booking.id,
-        ):
-            raise Conflict("That time was taken in the meantime", code="slot_taken")
+        )
         tx.status = TxStatus.CONFIRMED
         payments.request_payment(db, tx)
     else:
@@ -430,17 +491,25 @@ def answer_quote(db: Session, customer: User, booking_id: uuid.UUID, accept: boo
 
 
 def answer_proposed_time(
-    db: Session, customer: User, booking_id: uuid.UUID, accept: bool
+    db: Session,
+    customer: User,
+    booking_id: uuid.UUID,
+    accept: bool,
+    expected_time: datetime | None = None,
 ) -> Booking:
     """Agree to (or turn down) the mechanic's suggested time.
 
     Turning it down keeps the original time and status; either side can then cancel, or
     the mechanic can accept the original time or suggest another.
     """
-    booking, tx = _customer_booking(db, customer, booking_id)
+    booking, tx = _customer_booking(db, customer, booking_id, calendar=accept)
     if booking.proposed_for is None:
         raise UnprocessableEntity("There is no new time to answer", code="no_proposal")
     _need(tx, *RESCHEDULABLE)
+    if expected_time is not None and expected_time != booking.proposed_for:
+        raise Conflict(
+            "The suggested time changed. Review the new appointment.", code="proposal_changed"
+        )
     if accept:
         _check_time(
             db, booking.mechanic_id, booking.proposed_for, booking.duration_minutes,
@@ -459,7 +528,13 @@ def answer_proposed_time(
     return booking
 
 
-def cancel_booking(db: Session, user: User, booking_id: uuid.UUID, reason: str | None) -> Booking:
+def cancel_booking(
+    db: Session,
+    user: User,
+    booking_id: uuid.UUID,
+    reason: str | None,
+    expected_fee_minor: int | None = None,
+) -> Booking:
     """Either side can cancel before the work starts.
 
     A paid booking is refunded in full, except when the *customer* cancels inside the
@@ -472,6 +547,17 @@ def cancel_booking(db: Session, user: User, booking_id: uuid.UUID, reason: str |
     fee = (
         payments.late_cancel_fee(tx, booking.scheduled_for) if user.id == booking.customer_id else 0
     )
+    if tx.escrow_status == EscrowStatus.FROZEN:
+        raise Conflict("This booking has an open dispute", code="dispute_open")
+    if tx.paid_at is None and payments.payment_in_progress(db, tx.id):
+        raise Conflict(
+            "Check the existing payment before cancelling this booking", code="payment_in_progress"
+        )
+    charged_fee = fee if tx.paid_at is not None else 0
+    if expected_fee_minor is not None and expected_fee_minor != charged_fee:
+        raise Conflict(
+            "The cancellation fee changed. Review it before cancelling.", code="fee_changed"
+        )
     payments.cancel_and_refund(db, tx, reason=reason or "Booking cancelled", fee_minor=fee)
     db.commit()
     other = booking.mechanic_id if user.id == booking.customer_id else booking.customer_id
