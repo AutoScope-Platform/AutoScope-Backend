@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 from app.core.permissions import Role
@@ -118,6 +120,56 @@ def test_checkout_splits_by_seller_and_takes_stock(client, db, world):
     assert stock["Filter"] == (0, ListingStatus.SOLD)  # last unit taken
 
 
+def test_cart_revision_and_order_actions_use_current_server_state(client, db, world):
+    admin, buyer, s1, s2 = world
+    part = _part(client, db, s1, admin, price=250000, stock=5)
+    buyer_headers = auth_headers(buyer)
+    seller_headers = auth_headers(s1)
+    client.put(
+        f"{API}/cart/items",
+        json={"listing_id": part["id"], "quantity": 2},
+        headers=buyer_headers,
+    )
+    cart = client.get(f"{API}/cart?delivery_city=Lagos", headers=buyer_headers).json()
+    assert cart["items"][0]["seller_id"] == str(s1.id)
+    assert cart["total_minor"] == 500000
+
+    client.put(
+        f"{API}/me/delivery-settings",
+        json={"same_city_fee_minor": 80000, "other_city_fee_minor": 120000},
+        headers=seller_headers,
+    )
+    body = {"delivery_address": "12 Allen Avenue", "delivery_city": "Lagos", "revision": cart["revision"]}
+    headers = {**buyer_headers, "Idempotency-Key": "reviewed-cart"}
+    stale = client.post(f"{API}/checkout", json=body, headers=headers)
+    assert stale.status_code == 409
+    assert client.get(f"{API}/orders", headers=buyer_headers).json()["items"] == []
+
+    fresh = client.get(f"{API}/cart?delivery_city=Lagos", headers=buyer_headers).json()
+    body["revision"] = fresh["revision"]
+    db.get(Listing, uuid.UUID(part["id"])).stock = 4
+    db.commit()
+    assert client.post(f"{API}/checkout", json=body, headers=headers).status_code == 409
+    updated = client.get(f"{API}/cart?delivery_city=Lagos", headers=buyer_headers).json()
+    body["revision"] = updated["revision"]
+    paid_order = client.post(f"{API}/checkout", json=body, headers=headers)
+    assert paid_order.status_code == 201
+    order = paid_order.json()["orders"][0]
+    assert order["amount_minor"] == 580000 and order["can_cancel"]
+    assert client.post(f"{API}/checkout", json=body, headers=headers).json() == paid_order.json()
+    assert client.get(f"{API}/orders?as_seller=true", headers=auth_headers(s2)).json()["items"] == []
+    path = f"{API}/orders/{order['id']}"
+    _pay(client, buyer, order)
+    assert client.get(f"{API}/orders?as_seller=true", headers=seller_headers).json()["items"][0]["can_ship"]
+    assert not client.get(path, headers=buyer_headers).json()["can_confirm_received"]
+    payment = client.get(f"{API}/transactions/{order['ref']}", headers=buyer_headers).json()
+    assert payment["order_id"] == order["id"]
+    client.post(f"{path}/ship", json={"tracking_note": "Delivered by courier"}, headers=seller_headers)
+    assert client.get(path, headers=buyer_headers).json()["can_confirm_received"]
+    done = client.post(f"{path}/confirm-received", headers=buyer_headers).json()
+    assert done["status"] == "delivered" and done["escrow_status"] == "held"
+
+
 def test_full_parts_lifecycle_and_payout(client, db, world):
     admin, buyer, s1, _ = world
     part = _part(client, db, s1, admin, price=10_000_00, stock=2)
@@ -205,7 +257,13 @@ def test_vehicle_purchase_with_accepted_offer(client, db, world):
         json={"accept": True},
         headers=auth_headers(dealer),
     )
-    order = client.post(buy, json={"inquiry_id": inquiry["id"]}, headers=auth_headers(buyer))
+    purchase_headers = {**auth_headers(buyer), "Idempotency-Key": "accepted-price"}
+    body = {"inquiry_id": inquiry["id"], "expected_price_minor": 9_000_000_00}
+    assert client.post(buy, json=body, headers=purchase_headers).status_code == 409
+    body["expected_price_minor"] = 8_500_000_00
+    order = client.post(buy, json=body, headers=purchase_headers)
+    replayed = client.post(buy, json=body, headers=purchase_headers)
+    assert replayed.status_code == 201 and replayed.json() == order.json()
     assert order.status_code == 201 and order.json()["amount_minor"] == 8_500_000_00
     assert order.json()["ref"].startswith("VEH-")
     assert (

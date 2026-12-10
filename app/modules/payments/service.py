@@ -331,6 +331,14 @@ def can_pay(tx: Transaction, user: User) -> bool:
     )
 
 
+def payment_in_progress(db: Session, tx_id: uuid.UUID) -> bool:
+    return db.scalar(
+        select(Payment.id)
+        .where(Payment.transaction_id == tx_id, Payment.status == PaymentStatus.INITIATED)
+        .limit(1)
+    ) is not None
+
+
 def start_payment(
     db: Session, user: User, tx_id: uuid.UUID, method: PaymentMethod
 ) -> tuple[Payment, str, str | None]:
@@ -346,12 +354,7 @@ def start_payment(
         raise Conflict("This transaction is already paid", code="already_paid")
     if not can_pay(tx, user):
         raise UnprocessableEntity("This transaction is not ready for payment", code="not_payable")
-    active = db.scalar(
-        select(Payment.id)
-        .where(Payment.transaction_id == tx.id, Payment.status == PaymentStatus.INITIATED)
-        .limit(1)
-    )
-    if active is not None:
+    if payment_in_progress(db, tx.id):
         raise Conflict("A payment is already in progress for this transaction", code="payment_in_progress")
 
     gateway = registry.get_payments()

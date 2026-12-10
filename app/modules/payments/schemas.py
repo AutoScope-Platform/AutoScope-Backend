@@ -46,6 +46,7 @@ class TransactionOut(_Orm):
 
 class TransactionDetailOut(TransactionOut):
     can_pay: bool
+    order_id: uuid.UUID | None = None
 
 
 class TransactionPage(BaseModel):

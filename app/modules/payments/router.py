@@ -11,6 +11,7 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import HTMLResponse
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
@@ -26,6 +27,7 @@ from app.modules.identity.deps import (
     user_rate_limit,
 )
 from app.modules.identity.models import User
+from app.modules.orders.models import Order
 from app.modules.payments import service
 from app.modules.payments.models import (
     Category,
@@ -163,8 +165,11 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
     tx = service.get_transaction_by_ref(db, reference)
     if not service.can_view(tx, user):
         raise Forbidden("This is not your transaction", code="forbidden")
+    order_id = db.scalar(select(Order.id).where(Order.transaction_id == tx.id))
     return TransactionDetailOut(
-        **TransactionOut.model_validate(tx).model_dump(), can_pay=service.can_pay(tx, user)
+        **TransactionOut.model_validate(tx).model_dump(),
+        can_pay=service.can_pay(tx, user),
+        order_id=order_id,
     )
 
 

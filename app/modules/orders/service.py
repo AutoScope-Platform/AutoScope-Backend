@@ -16,6 +16,8 @@ transaction amount, so it is paid, held in escrow and refunded with the parts.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import timedelta
 
@@ -25,8 +27,9 @@ from sqlalchemy.orm import Session
 
 from app.core import db as db_module
 from app.core.db import utcnow
-from app.core.errors import BadRequest, NotFound, UnprocessableEntity
+from app.core.errors import BadRequest, Conflict, NotFound, UnprocessableEntity
 from app.core.events import Event, publish, subscribe
+from app.core.pagination import paginate_cursor
 from app.core.permissions import ADMIN_ROLES
 from app.modules.catalog import service as catalog
 from app.modules.catalog.models import (
@@ -39,7 +42,7 @@ from app.modules.catalog.models import (
 from app.modules.identity.models import User
 from app.modules.orders.models import CartItem, DeliverySettings, Order, OrderItem
 from app.modules.payments import service as payments
-from app.modules.payments.models import FINAL_STATUSES, Transaction, TransactionKind, TxStatus
+from app.modules.payments.models import EscrowStatus, Transaction, TransactionKind, TxStatus
 
 # Shipped orders the buyer never confirmed are completed automatically after this long.
 AUTO_CONFIRM_AFTER = timedelta(days=7)
@@ -48,6 +51,10 @@ AUTO_CONFIRM_AFTER = timedelta(days=7)
 # ======================================================================================
 # Cart
 # ======================================================================================
+def lock_buyer(db: Session, buyer: User) -> None:
+    db.execute(select(User.id).where(User.id == buyer.id).with_for_update(key_share=True))
+
+
 def _cart_listing(db: Session, buyer: User, listing_id: uuid.UUID) -> Listing:
     listing = db.get(Listing, listing_id)
     if listing is None or listing.status != ListingStatus.LIVE or listing.type != ListingType.PART:
@@ -62,6 +69,7 @@ def set_cart_item(db: Session, buyer: User, listing_id: uuid.UUID, quantity: int
 
     One statement each way, so two requests at once (a double tap, two phones) both succeed
     instead of the second failing on the one-line-per-part rule (found by the load test)."""
+    lock_buyer(db, buyer)
     if quantity <= 0:
         db.execute(
             delete(CartItem).where(CartItem.user_id == buyer.id, CartItem.listing_id == listing_id)
@@ -92,12 +100,13 @@ def get_cart(db: Session, buyer: User) -> list[tuple[CartItem, Listing]]:
         select(CartItem, Listing)
         .join(Listing, Listing.id == CartItem.listing_id)
         .where(CartItem.user_id == buyer.id)
-        .order_by(CartItem.created_at)
+        .order_by(CartItem.created_at, CartItem.id)
     ).all()
     return [(c, listing) for c, listing in rows]
 
 
 def clear_cart(db: Session, buyer: User) -> None:
+    lock_buyer(db, buyer)
     for item in db.scalars(select(CartItem).where(CartItem.user_id == buyer.id)):
         db.delete(item)
     db.commit()
@@ -156,10 +165,12 @@ def _seller_city(seller: User | None, listings: list[Listing]) -> str | None:
     return next((listing.city for listing in listings if listing.city), None)
 
 
-def cart_by_seller(db: Session, buyer: User, delivery_city: str | None) -> list[dict]:
+def cart_by_seller(
+    db: Session, cart: list[tuple[CartItem, Listing]], delivery_city: str | None
+) -> list[dict]:
     """The cart grouped per seller with each seller's delivery fee, for the cart screen."""
     groups: dict[uuid.UUID, list[tuple[CartItem, Listing]]] = {}
-    for item, listing in get_cart(db, buyer):
+    for item, listing in cart:
         groups.setdefault(listing.seller_id, []).append((item, listing))
     out = []
     for seller_id, rows in groups.items():
@@ -169,6 +180,7 @@ def cart_by_seller(db: Session, buyer: User, delivery_city: str | None) -> list[
         out.append(
             {
                 "seller": seller,
+                "rows": rows,
                 "subtotal_minor": subtotal,
                 "delivery_fee_minor": delivery_fee(
                     settings,
@@ -185,6 +197,21 @@ def cart_by_seller(db: Session, buyer: User, delivery_city: str | None) -> list[
 # ======================================================================================
 # Checkout
 # ======================================================================================
+def cart_revision(groups: list[dict]) -> str:
+    costs = sorted(
+        (
+            str(group["seller"].id),
+            group["delivery_fee_minor"],
+            sorted(
+                (str(listing.id), item.quantity, listing.price_minor, listing.stock, listing.status.value)
+                for item, listing in group["rows"]
+            ),
+        )
+        for group in groups
+    )
+    return hashlib.sha256(json.dumps(costs).encode()).hexdigest()
+
+
 def checkout(
     db: Session,
     buyer: User,
@@ -192,6 +219,7 @@ def checkout(
     delivery_address: str,
     delivery_city: str | None,
     contact_phone: str | None,
+    revision: str | None = None,
 ) -> list[Order]:
     """Turn the cart into one order per seller. Does NOT commit (see `run_idempotent`)."""
     cart = get_cart(db, buyer)
@@ -206,30 +234,27 @@ def checkout(
             .where(Listing.id.in_([c.listing_id for c, _ in cart]))
             .order_by(Listing.id)
             .with_for_update()
+            .execution_options(populate_existing=True)
         )
     }
-    by_seller: dict[uuid.UUID, list[tuple[Listing, int]]] = {}
-    for item, _ in cart:
-        listing = locked[item.listing_id]
-        if listing.status != ListingStatus.LIVE or listing.type != ListingType.PART:
+    rows = [(item, locked.get(item.listing_id)) for item, _ in cart]
+    for item, listing in rows:
+        if listing is None or listing.status != ListingStatus.LIVE or listing.type != ListingType.PART:
             raise UnprocessableEntity(
-                f"“{listing.title}” is no longer available", code="listing_unavailable"
+                "A part in your cart is no longer available", code="listing_unavailable"
             )
         if listing.stock is not None and item.quantity > listing.stock:
             raise UnprocessableEntity(
                 f"Only {listing.stock} of “{listing.title}” left", code="insufficient_stock"
             )
-        by_seller.setdefault(listing.seller_id, []).append((listing, item.quantity))
-
+    groups = cart_by_seller(db, [(item, listing) for item, listing in rows if listing], delivery_city)
+    if revision is not None and revision != cart_revision(groups):
+        raise Conflict("Your cart or delivery fees changed. Review the updated total.", code="cart_changed")
     orders: list[Order] = []
-    for seller_id, lines in by_seller.items():
-        subtotal = sum(listing.price_minor * qty for listing, qty in lines)
-        fee = delivery_fee(
-            get_delivery_settings(db, seller_id),
-            seller_city=_seller_city(db.get(User, seller_id), [listing for listing, _ in lines]),
-            delivery_city=delivery_city,
-            subtotal_minor=subtotal,
-        )
+    for group in groups:
+        seller_id = group["seller"].id
+        subtotal = group["subtotal_minor"]
+        fee = group["delivery_fee_minor"]
         tx = payments.create_transaction(
             db,
             kind=TransactionKind.PARTS_ORDER,
@@ -247,7 +272,8 @@ def checkout(
             contact_phone=contact_phone,
             delivery_fee_minor=fee,
         )
-        for listing, qty in lines:
+        for item, listing in group["rows"]:
+            qty = item.quantity
             order.items.append(
                 OrderItem(
                     listing_id=listing.id,
@@ -288,6 +314,7 @@ def purchase_vehicle(
     *,
     inquiry_id: uuid.UUID | None,
     contact_phone: str | None,
+    expected_price_minor: int | None = None,
 ) -> Order:
     """Buy a listed vehicle at its price, or at the price of an offer the seller accepted.
 
@@ -314,6 +341,8 @@ def purchase_vehicle(
         ):
             raise UnprocessableEntity("That offer was not accepted", code="invalid_offer")
         price = offer.offer_minor
+    if expected_price_minor is not None and expected_price_minor != price:
+        raise Conflict("The vehicle price changed. Review the updated listing.", code="price_changed")
     tx = payments.create_transaction(
         db,
         kind=TransactionKind.VEHICLE_SALE,
@@ -335,14 +364,26 @@ def purchase_vehicle(
     )
     listing.status = ListingStatus.RESERVED
     db.add(order)
-    db.commit()
-    publish("order.created", order_id=str(order.id), seller_id=str(order.seller_id), ref=tx.ref)
+    db.flush()
     return order
+
+
+def publish_vehicle_purchase(order_id: str, seller_id: str, ref: str) -> None:
+    publish("order.created", order_id=order_id, seller_id=seller_id, ref=ref)
 
 
 # ======================================================================================
 # Reading
 # ======================================================================================
+def list_orders(
+    db: Session, viewer: User, *, as_seller: bool, limit: int, cursor: str | None
+) -> tuple[list[Order], str | None]:
+    participant = Order.seller_id if as_seller else Order.buyer_id
+    return paginate_cursor(
+        db, select(Order).where(participant == viewer.id), Order, limit=limit, cursor=cursor
+    )
+
+
 def get_order(db: Session, order_id: uuid.UUID, viewer: User) -> tuple[Order, Transaction]:
     order = db.get(Order, order_id)
     if order is None or not (
@@ -389,6 +430,26 @@ def _on_payment_succeeded(event: Event) -> None:
         db.close()
 
 
+def ready_to_ship(tx: Transaction) -> bool:
+    return (
+        not _is_vehicle(tx)
+        and tx.paid_at is not None
+        and tx.status in (TxStatus.PENDING, TxStatus.CONFIRMED)
+    )
+
+
+def ready_to_receive(tx: Transaction) -> bool:
+    ready = (TxStatus.PENDING, TxStatus.CONFIRMED) if _is_vehicle(tx) else (TxStatus.SHIPPED,)
+    return tx.paid_at is not None and tx.status in ready
+
+
+def ready_to_cancel(tx: Transaction) -> bool:
+    return (
+        tx.status in (TxStatus.PENDING, TxStatus.CONFIRMED)
+        and (tx.paid_at is None or tx.escrow_status == EscrowStatus.HELD)
+    )
+
+
 def ship_order(db: Session, seller: User, order_id: uuid.UUID, tracking_note: str | None) -> Order:
     order, tx = _order_and_tx_locked(db, order_id)
     if order.seller_id != seller.id:
@@ -396,7 +457,7 @@ def ship_order(db: Session, seller: User, order_id: uuid.UUID, tracking_note: st
     if _is_vehicle(tx):
         raise UnprocessableEntity("Vehicle sales are not shipped", code="not_shippable")
     # `paid_at` is the truth; the status may lag a moment behind it.
-    if tx.paid_at is None or tx.status not in (TxStatus.PENDING, TxStatus.CONFIRMED):
+    if not ready_to_ship(tx):
         raise UnprocessableEntity("This order cannot be shipped now", code="invalid_status")
     order.shipped_at, order.tracking_note = utcnow(), tracking_note
     payments.set_status(db, tx, TxStatus.SHIPPED)
@@ -419,8 +480,7 @@ def confirm_received(db: Session, buyer: User, order_id: uuid.UUID) -> Order:
 
 def _complete(db: Session, order: Order, tx: Transaction) -> None:
     """Mark the sale done. Vehicles complete from confirmed; parts must have shipped."""
-    ready = (TxStatus.PENDING, TxStatus.CONFIRMED) if _is_vehicle(tx) else (TxStatus.SHIPPED,)
-    if tx.paid_at is None or tx.status not in ready:
+    if not ready_to_receive(tx):
         raise UnprocessableEntity("This order cannot be confirmed yet", code="invalid_status")
     if _is_vehicle(tx):
         payments.mark_completed(db, tx, TxStatus.COMPLETED)
@@ -437,8 +497,10 @@ def cancel_order(db: Session, user: User, order_id: uuid.UUID, reason: str | Non
     order, tx = _order_and_tx_locked(db, order_id)
     if user.id not in (order.buyer_id, order.seller_id):
         raise NotFound("Order not found", code="order_not_found")
-    if tx.status in FINAL_STATUSES or tx.status not in (TxStatus.PENDING, TxStatus.CONFIRMED):
+    if tx.status not in (TxStatus.PENDING, TxStatus.CONFIRMED):
         raise UnprocessableEntity("This order can no longer be cancelled", code="invalid_status")
+    if tx.escrow_status == EscrowStatus.FROZEN:
+        raise UnprocessableEntity("This order has an open dispute", code="dispute_open")
     deadline = payments.cancel_deadline(tx)
     if user.id == order.buyer_id and deadline is not None and utcnow() > deadline:
         # The seller's cancellation window (FR-10.3) has passed; the seller can still cancel.
@@ -447,6 +509,8 @@ def cancel_order(db: Session, user: User, order_id: uuid.UUID, reason: str | Non
             code="cancellation_window_passed",
             details={"deadline": deadline.isoformat()},
         )
+    if tx.paid_at is None and payments.payment_in_progress(db, tx.id):
+        raise Conflict("Check the existing payment before cancelling this order", code="payment_in_progress")
     payments.cancel_and_refund(db, tx, reason=reason or "Order cancelled")
     for item in order.items:
         listing = (

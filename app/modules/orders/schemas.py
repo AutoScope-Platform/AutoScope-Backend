@@ -17,6 +17,7 @@ class CartItemIn(BaseModel):
 
 class CartLineOut(BaseModel):
     listing_id: uuid.UUID
+    seller_id: uuid.UUID
     title: str
     unit_price_minor: int
     quantity: int
@@ -37,6 +38,7 @@ class CartSellerOut(BaseModel):
 
 
 class CartOut(BaseModel):
+    revision: str
     items: list[CartLineOut]
     subtotal_minor: int
     delivery_city: str | None = Field(None, description="The city the fees were worked out for.")
@@ -58,12 +60,14 @@ class DeliverySettingsOut(DeliverySettingsIn):
 
 
 class CheckoutIn(BaseModel):
+    revision: str | None = Field(None, max_length=64)
     delivery_address: str = Field(min_length=5, max_length=300, examples=["12 Allen Ave, Ikeja"])
     delivery_city: str | None = Field(None, max_length=80)
     contact_phone: str | None = Field(None, max_length=20)
 
 
 class VehiclePurchaseIn(BaseModel):
+    expected_price_minor: int | None = Field(None, ge=0)
     inquiry_id: uuid.UUID | None = Field(None, description="An accepted offer to buy at.")
     contact_phone: str | None = Field(None, max_length=20)
 
@@ -84,6 +88,10 @@ class OrderOut(BaseModel):
     escrow_status: EscrowStatus
     amount_minor: int
     payment_due: bool
+    paid_at: datetime | None = None
+    can_ship: bool = False
+    can_confirm_received: bool = False
+    can_cancel: bool = False
     buyer_id: uuid.UUID
     seller_id: uuid.UUID
     items: list[OrderItemOut]
@@ -98,6 +106,11 @@ class OrderOut(BaseModel):
         None, description="The buyer can cancel until then (seller's window). Null = until shipped."
     )
     created_at: datetime
+
+
+class OrderPage(BaseModel):
+    items: list[OrderOut]
+    next_cursor: str | None = None
 
 
 class CheckoutOut(BaseModel):

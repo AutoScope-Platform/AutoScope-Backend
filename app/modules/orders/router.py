@@ -7,7 +7,7 @@ import uuid
 from fastapi import APIRouter, Depends, Header, Query, status
 from sqlalchemy.orm import Session
 
-from app.core.db import get_db
+from app.core.db import get_db, utcnow
 from app.core.errors import error_responses
 from app.core.idempotency import run_idempotent
 from app.core.permissions import Capability
@@ -27,6 +27,7 @@ from app.modules.orders.schemas import (
     DeliverySettingsOut,
     OrderItemOut,
     OrderOut,
+    OrderPage,
     ShipIn,
     VehiclePurchaseIn,
 )
@@ -38,8 +39,13 @@ BuyerUser = Depends(require_capability(Capability.PURCHASE))
 PartsSeller = Depends(require_capability(Capability.LIST_PARTS))
 
 
-def _order_out(db: Session, order: Order, tx=None) -> OrderOut:
+def _order_out(db: Session, order: Order, user: User, tx=None) -> OrderOut:
     tx = tx or payments.get_transaction(db, order.transaction_id)
+    buyer = order.buyer_id == user.id
+    deadline = payments.cancel_deadline(tx)
+    can_cancel = buyer and service.ready_to_cancel(tx) and (deadline is None or utcnow() <= deadline)
+    if can_cancel and tx.paid_at is None:
+        can_cancel = not payments.payment_in_progress(db, tx.id)
     return OrderOut(
         id=order.id, transaction_id=tx.id, ref=tx.ref, kind=tx.kind, status=tx.status,
         escrow_status=tx.escrow_status, amount_minor=tx.amount_minor, payment_due=tx.payment_due,
@@ -50,7 +56,9 @@ def _order_out(db: Session, order: Order, tx=None) -> OrderOut:
         delivery_address=order.delivery_address, delivery_city=order.delivery_city,
         contact_phone=order.contact_phone, tracking_note=order.tracking_note,
         shipped_at=order.shipped_at, created_at=order.created_at,
-        cancel_until=payments.cancel_deadline(tx),
+        cancel_until=deadline, paid_at=tx.paid_at,
+        can_ship=order.seller_id == user.id and service.ready_to_ship(tx),
+        can_confirm_received=buyer and service.ready_to_receive(tx), can_cancel=can_cancel,
     )  # fmt: skip
 
 
@@ -68,29 +76,33 @@ def get_cart(
     delivery_city: str | None = Query(None, max_length=80, examples=["Lagos"]),
 ) -> CartOut:
     lines = []
-    for item, listing in service.get_cart(db, user):
+    cart = service.get_cart(db, user)
+    for item, listing in cart:
         ok = listing.status.value == "live" and (
             listing.stock is None or item.quantity <= listing.stock
         )
         lines.append(
             CartLineOut(
-                listing_id=listing.id, title=listing.title, unit_price_minor=listing.price_minor,
+                listing_id=listing.id, seller_id=listing.seller_id,
+                title=listing.title, unit_price_minor=listing.price_minor,
                 quantity=item.quantity, line_total_minor=listing.price_minor * item.quantity,
                 in_stock=ok,
             )
         )  # fmt: skip
+    groups = service.cart_by_seller(db, cart, delivery_city)
     sellers = [
         CartSellerOut(
             seller_id=g["seller"].id, seller_name=g["seller"].display_name,
             subtotal_minor=g["subtotal_minor"], delivery_fee_minor=g["delivery_fee_minor"],
             free_delivery_over_minor=g["free_delivery_over_minor"],
         )
-        for g in service.cart_by_seller(db, user, delivery_city)
+        for g in groups
     ]  # fmt: skip
     subtotal = sum(line.line_total_minor for line in lines)
     delivery = sum(s.delivery_fee_minor for s in sellers)
     return CartOut(
-        items=lines, subtotal_minor=subtotal, delivery_city=delivery_city, sellers=sellers,
+        revision=service.cart_revision(groups), items=lines, subtotal_minor=subtotal,
+        delivery_city=delivery_city, sellers=sellers,
         delivery_minor=delivery, total_minor=subtotal + delivery,
     )  # fmt: skip
 
@@ -158,16 +170,14 @@ def do_checkout(
     db: Session = Depends(get_db),
     idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ):
-    def operation() -> dict:
-        orders = service.checkout(
-            db, user, delivery_address=body.delivery_address,
-            delivery_city=body.delivery_city, contact_phone=body.contact_phone,
-        )  # fmt: skip
-        return CheckoutOut(orders=[_order_out(db, o) for o in orders]).model_dump(mode="json")
+    service.lock_buyer(db, user)
 
-    return run_idempotent(
-        db, user.id, idempotency_key, "checkout", body.model_dump(mode="json"), operation
-    )
+    def operation() -> dict:
+        orders = service.checkout(db, user, **body.model_dump())
+        return CheckoutOut(orders=[_order_out(db, o, user) for o in orders]).model_dump(mode="json")
+
+    payload = body.model_dump(mode="json", exclude={"revision"} if body.revision is None else set())
+    return run_idempotent(db, user.id, idempotency_key, "checkout", payload, operation)
 
 
 @router.post(
@@ -183,14 +193,41 @@ def purchase_vehicle(
     body: VehiclePurchaseIn,
     user: User = BuyerUser,
     db: Session = Depends(get_db),
+    idempotency_key: str | None = Header(None, alias="Idempotency-Key"),
 ):
-    order = service.purchase_vehicle(
-        db, user, listing_id, inquiry_id=body.inquiry_id, contact_phone=body.contact_phone
-    )
-    return _order_out(db, order)
+    service.lock_buyer(db, user)
+    created = False
+
+    def operation() -> dict:
+        nonlocal created
+        order = service.purchase_vehicle(db, user, listing_id, **body.model_dump())
+        created = True
+        return _order_out(db, order, user).model_dump(mode="json")
+
+    if idempotency_key is None:
+        result = operation()
+        db.commit()
+    else:
+        payload = {"listing_id": str(listing_id), **body.model_dump(mode="json")}
+        result = run_idempotent(db, user.id, idempotency_key, "vehicle-purchase", payload, operation)
+    if created:
+        service.publish_vehicle_purchase(result["id"], result["seller_id"], result["ref"])
+    return result
 
 
 # --- Order lifecycle ---------------------------------------------------------------------
+@router.get("/orders", response_model=OrderPage, summary="My purchases or orders received")
+def orders(
+    user: CurrentUser,
+    as_seller: bool = False,
+    limit: int = Query(20, ge=1, le=100),
+    cursor: str | None = None,
+    db: Session = Depends(get_db),
+) -> OrderPage:
+    rows, next_cursor = service.list_orders(db, user, as_seller=as_seller, limit=limit, cursor=cursor)
+    return OrderPage(items=[_order_out(db, row, user) for row in rows], next_cursor=next_cursor)
+
+
 @router.get(
     "/orders/{order_id}",
     response_model=OrderOut,
@@ -199,7 +236,7 @@ def purchase_vehicle(
 )
 def get_order(order_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
     order, tx = service.get_order(db, order_id, user)
-    return _order_out(db, order, tx)
+    return _order_out(db, order, user, tx)
 
 
 @router.post(
@@ -209,7 +246,7 @@ def get_order(order_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_
     responses=error_responses(404, 422),
 )
 def ship(order_id: uuid.UUID, body: ShipIn, user: CurrentUser, db: Session = Depends(get_db)):
-    return _order_out(db, service.ship_order(db, user, order_id, body.tracking_note))
+    return _order_out(db, service.ship_order(db, user, order_id, body.tracking_note), user)
 
 
 @router.post(
@@ -220,7 +257,7 @@ def ship(order_id: uuid.UUID, body: ShipIn, user: CurrentUser, db: Session = Dep
     responses=error_responses(404, 422),
 )
 def confirm_received(order_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
-    return _order_out(db, service.confirm_received(db, user, order_id))
+    return _order_out(db, service.confirm_received(db, user, order_id), user)
 
 
 @router.post(
@@ -230,4 +267,4 @@ def confirm_received(order_id: uuid.UUID, user: CurrentUser, db: Session = Depen
     responses=error_responses(404, 422),
 )
 def cancel(order_id: uuid.UUID, body: CancelIn, user: CurrentUser, db: Session = Depends(get_db)):
-    return _order_out(db, service.cancel_order(db, user, order_id, body.reason))
+    return _order_out(db, service.cancel_order(db, user, order_id, body.reason), user)
