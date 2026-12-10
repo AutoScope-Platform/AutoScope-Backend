@@ -39,6 +39,7 @@ class ReasonIn(BaseModel):
 
 class AnswerIn(BaseModel):
     accept: bool
+    offer_revision: str | None = Field(None, min_length=64, max_length=64)
 
 
 class ApplicationOut(BaseModel):
@@ -50,6 +51,7 @@ class ApplicationOut(BaseModel):
     payment_due: bool
     customer_id: uuid.UUID
     insurer_id: uuid.UUID
+    insurer_name: str | None = None
     product_title: str
     cover_type: str
     vehicle_summary: str
@@ -57,6 +59,8 @@ class ApplicationOut(BaseModel):
     premium_minor: int | None
     terms: str | None
     offer_valid_until: datetime | None
+    offer_revision: str | None = None
+    policy_id: uuid.UUID | None = None
     decline_reason: str | None
     is_renewal: bool
     quote_request_id: uuid.UUID | None = None
@@ -89,6 +93,7 @@ class PolicyOut(BaseModel):
     ends_on: date
     holder_id: uuid.UUID
     insurer_id: uuid.UUID
+    insurer_name: str | None = None
     disclosure: str = Field(INSURANCE_DISCLOSURE, description="Show with the policy (FSD 5.7).")
 
 

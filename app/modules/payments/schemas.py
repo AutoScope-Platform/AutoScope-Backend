@@ -49,6 +49,7 @@ class TransactionDetailOut(TransactionOut):
     order_id: uuid.UUID | None = None
     booking_id: uuid.UUID | None = None
     tow_job_id: uuid.UUID | None = None
+    insurance_application_id: uuid.UUID | None = None
 
 
 class TransactionPage(BaseModel):

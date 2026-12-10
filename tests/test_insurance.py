@@ -267,3 +267,115 @@ def test_renewal_continues_from_the_end_date_and_job_reminds(client, db, world):
     after = date.fromisoformat(policy["ends_on"]) + timedelta(days=1)
     assert service.run_policy_lifecycle(db, today=after)["expired"] == 1
     assert db.get(Policy, policy["id"]).status == PolicyStatus.EXPIRED
+
+
+def test_mobile_review_and_retry_through_policy_and_claim(client, db, world):
+    insurer, customer, product, vehicle = world
+    customer_headers = auth_headers(customer)
+    insurer_headers = auth_headers(insurer)
+    stranger_headers = auth_headers(make_user(db, Role.VEHICLE_OWNER))
+    insurance = f"{API}/insurance"
+    payload = {"product_id": product["id"], "vehicle_id": vehicle["id"], "details": "Private use"}
+    headers = {**customer_headers, "Idempotency-Key": "application-retry"}
+    first = client.post(f"{insurance}/applications", json=payload, headers=headers)
+    replay = client.post(f"{insurance}/applications", json=payload, headers=headers)
+    assert first.status_code == replay.status_code == 201
+    application = first.json()
+    assert replay.json()["id"] == application["id"]
+    assert application["insurer_name"] == "SafeCover"
+    assert "SafeCover" in application["disclosure"]
+    assert (
+        client.post(
+            f"{insurance}/applications", json={**payload, "details": "Business"}, headers=headers
+        ).status_code
+        == 409
+    )
+    path = f"{insurance}/applications/{application['id']}"
+    first_offer = client.put(
+        f"{path}/offer",
+        json={"premium_minor": 2500000, "terms": "First offer"},
+        headers=insurer_headers,
+    ).json()
+    revised = client.put(
+        f"{path}/offer",
+        json={"premium_minor": 2600000, "terms": "Revised terms"},
+        headers=insurer_headers,
+    ).json()
+    assert first_offer["offer_revision"] != revised["offer_revision"]
+    stale = client.post(
+        f"{path}/answer",
+        json={"accept": True, "offer_revision": first_offer["offer_revision"]},
+        headers=customer_headers,
+    )
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "offer_revised"
+    accepted = client.post(
+        f"{path}/answer",
+        json={"accept": True, "offer_revision": revised["offer_revision"]},
+        headers=customer_headers,
+    )
+    assert accepted.status_code == 200 and accepted.json()["payment_due"]
+    payment = client.post(
+        f"{API}/payments",
+        json={"transaction_id": application["transaction_id"]},
+        headers={**customer_headers, "Idempotency-Key": "policy-payment"},
+    ).json()
+    withdraw = client.post(f"{path}/cancel", headers=customer_headers)
+    assert withdraw.status_code == 409
+    assert withdraw.json()["error"]["code"] == "payment_in_progress"
+    for _ in range(2):
+        assert (
+            client.post(
+                f"{API}/payments/{payment['reference']}/verify", headers=customer_headers
+            ).status_code
+            == 200
+        )
+    policy_id = client.get(path, headers=customer_headers).json()["policy_id"]
+    assert [
+        item["id"] for item in client.get(f"{API}/me/policies", headers=customer_headers).json()
+    ] == [policy_id]
+    tx = client.get(f"{API}/transactions/{application['ref']}", headers=customer_headers).json()
+    assert tx["insurance_application_id"] == application["id"]
+    policy_path = f"{insurance}/policies/{policy_id}"
+    assert client.get(f"{policy_path}/certificate", headers=stranger_headers).status_code == 404
+
+    claims = f"{policy_path}/claims"
+    claim_body = {
+        "incident_date": str(date.today()),
+        "description": "Broken windshield while parked",
+        "amount_claimed_minor": 250000,
+    }
+    claim_headers = {**customer_headers, "Idempotency-Key": "claim-retry"}
+    claim = client.post(claims, json=claim_body, headers=claim_headers)
+    assert claim.status_code == 201
+    claim_id = claim.json()["id"]
+    assert client.post(claims, json=claim_body, headers=claim_headers).json()["id"] == claim_id
+    claim_path = f"{insurance}/claims/{claim_id}"
+    large = b"%PDF-1.4\n" + b"x" * (8 * 1024 * 1024)
+    bad = client.post(
+        f"{claim_path}/documents",
+        files={"file": ("large.pdf", large, "application/pdf")},
+        headers=customer_headers,
+    )
+    assert bad.status_code == 400
+    assert client.get(claim_path, headers=stranger_headers).status_code == 404
+    assert client.get(claim_path, headers=customer_headers).json()["documents"] == []
+
+    renewal_headers = {**customer_headers, "Idempotency-Key": "renewal-retry"}
+    renewal = client.post(f"{policy_path}/renew", headers=renewal_headers)
+    assert renewal.status_code == 201 and renewal.json()["is_renewal"]
+    assert (
+        client.post(f"{policy_path}/renew", headers=renewal_headers).json()["id"]
+        == renewal.json()["id"]
+    )
+
+
+def test_comparison_replays_as_one_group(client, world):
+    _, customer, product, vehicle = world
+    url = f"{API}/insurance/quote-requests"
+    payload = {"product_ids": [product["id"]], "vehicle_id": vehicle["id"]}
+    headers = {**auth_headers(customer), "Idempotency-Key": "comparison-retry"}
+    first = client.post(url, json=payload, headers=headers)
+    replay = client.post(url, json=payload, headers=headers)
+    assert first.status_code == replay.status_code == 201
+    assert first.json() == replay.json()
+    assert len(first.json()["items"]) == 1

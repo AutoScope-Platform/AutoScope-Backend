@@ -29,6 +29,7 @@ from app.modules.identity.deps import (
     user_rate_limit,
 )
 from app.modules.identity.models import User
+from app.modules.insurance.models import Application
 from app.modules.orders.models import Order
 from app.modules.payments import service
 from app.modules.payments.models import (
@@ -170,10 +171,15 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
     order_id = None
     booking_id = None
     tow_job_id = None
+    insurance_application_id = None
     if tx.kind == TransactionKind.SERVICE_BOOKING:
         booking_id = db.scalar(select(Booking.id).where(Booking.transaction_id == tx.id))
     elif tx.kind == TransactionKind.HAULAGE_JOB:
         tow_job_id = db.scalar(select(HaulageJob.id).where(HaulageJob.transaction_id == tx.id))
+    elif tx.kind == TransactionKind.POLICY_PURCHASE:
+        insurance_application_id = db.scalar(
+            select(Application.id).where(Application.transaction_id == tx.id)
+        )
     elif tx.kind in (TransactionKind.PARTS_ORDER, TransactionKind.VEHICLE_SALE):
         order_id = db.scalar(select(Order.id).where(Order.transaction_id == tx.id))
     return TransactionDetailOut(
@@ -182,6 +188,7 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
         order_id=order_id,
         booking_id=booking_id,
         tow_job_id=tow_job_id,
+        insurance_application_id=insurance_application_id,
     )
 
 

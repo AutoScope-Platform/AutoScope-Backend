@@ -12,6 +12,8 @@ When the payment succeeds a policy is issued automatically and the dispute windo
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import date, timedelta
 
@@ -20,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.core import db as db_module
 from app.core.db import utcnow
-from app.core.errors import BadRequest, NotFound, UnprocessableEntity
+from app.core.errors import BadRequest, Conflict, NotFound, UnprocessableEntity
 from app.core.events import Event, publish, subscribe
 from app.core.legal import insurance_disclosure
 from app.core.pagination import paginate_page
@@ -69,12 +71,10 @@ def apply(
     application = _new_application(
         db, customer, product, vehicle, details, renewal_of_id=renewal_of_id
     )
-    db.commit()
-    _announce(db, application)
     return application
 
 
-def _announce(db: Session, application: Application) -> None:
+def announce_application(db: Session, application: Application) -> None:
     """Tell the insurer (after the commit)."""
     publish(
         "insurance.applied",
@@ -162,9 +162,6 @@ def request_quotes(
         _new_application(db, customer, p, vehicle, details, quote_request_id=group)
         for p in products
     ]
-    db.commit()
-    for application in applications:
-        _announce(db, application)
     return group, applications
 
 
@@ -295,10 +292,35 @@ def decline_application(
     return app
 
 
+def lock_scope(db: Session, scope: str) -> None:
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
+
+
+def offer_revision(app: Application) -> str | None:
+    if app.offer_valid_until is None:
+        return None
+    reviewed = json.dumps(
+        [str(app.id), app.premium_minor, app.terms, app.offer_valid_until.isoformat()]
+    )
+    return hashlib.sha256(reviewed.encode()).hexdigest()
+
+
 def answer_offer(
-    db: Session, customer: User, application_id: uuid.UUID, accept: bool
+    db: Session,
+    customer: User,
+    application_id: uuid.UUID,
+    accept: bool,
+    revision: str | None = None,
 ) -> Application:
+    candidate = db.get(Application, application_id)
+    if candidate is None or candidate.customer_id != customer.id:
+        raise NotFound("Application not found", code="application_not_found")
+    if accept and candidate.quote_request_id:
+        lock_scope(db, f"insurance-quote:{candidate.quote_request_id}")
     app, tx = _locked(db, application_id, customer=customer)
+    db.refresh(app)
+    if revision is not None and revision != offer_revision(app):
+        raise Conflict("The insurer revised this offer. Review it again.", code="offer_revised")
     _need(tx, TxStatus.QUOTE_SENT)
     if accept and app.offer_valid_until and app.offer_valid_until < utcnow():
         raise UnprocessableEntity(
@@ -354,6 +376,11 @@ def cancel_application(db: Session, customer: User, application_id: uuid.UUID) -
     _need(tx, TxStatus.AWAITING_INSURER, TxStatus.QUOTE_SENT, TxStatus.OFFER_ACCEPTED)
     if tx.paid_at is not None:
         raise UnprocessableEntity("A paid policy cannot be cancelled here", code="already_paid")
+    if payments.payment_in_progress(db, tx.id):
+        raise Conflict(
+            "Check the existing payment before withdrawing this application",
+            code="payment_in_progress",
+        )
     payments.cancel_and_refund(db, tx, reason="Application withdrawn")
     db.commit()
     return app
@@ -368,7 +395,7 @@ def _issue_policy_on_payment(event: Event) -> None:
         return
     db = db_module.new_session()  # looked up at call time so tests can swap it
     try:
-        tx = db.get(Transaction, uuid.UUID(event.payload["transaction_id"]))
+        tx = payments.get_transaction(db, uuid.UUID(event.payload["transaction_id"]), lock=True)
         app = (
             db.scalar(select(Application).where(Application.transaction_id == tx.id))
             if tx
@@ -514,11 +541,14 @@ def submit_claim(
         incident_date=incident_date, description=description.strip(), amount_claimed_minor=amount_minor,
     )  # fmt: skip
     db.add(claim)
-    db.commit()
-    publish(
-        "claim.submitted", claim_id=str(claim.id), insurer_id=str(policy.insurer_id), ref=claim.ref
-    )
+    db.flush()
     return claim
+
+
+def announce_claim(claim: Claim) -> None:
+    publish(
+        "claim.submitted", claim_id=str(claim.id), insurer_id=str(claim.insurer_id), ref=claim.ref
+    )
 
 
 def get_claim(db: Session, claim_id: uuid.UUID, viewer: User) -> Claim:
@@ -544,11 +574,11 @@ def add_claim_document(
     claim = get_claim(db, claim_id, holder)
     if claim.claimant_id != holder.id:
         raise NotFound("Claim not found", code="claim_not_found")
+    if not data or len(data) > CLAIM_FILE_MAX:
+        raise BadRequest("Upload a file no larger than 8 MB", code="file_too_large")
     content_type = checked_type(
         data, CLAIM_FILE_TYPES, message="Upload a JPEG, PNG or PDF", code="invalid_file_type"
     )
-    if not data or len(data) > CLAIM_FILE_MAX:
-        raise BadRequest("Files must be under 8 MB", code="file_too_large")
     key = f"claims/{claim.id}/{uuid.uuid4().hex}{CLAIM_FILE_TYPES[content_type]}"
     registry.get_storage().put(key, data, content_type)
     doc = ClaimDocument(
@@ -580,8 +610,13 @@ def decide_claim(
 ) -> Claim:
     """Insurer moves a claim through review to approved/rejected. (Settlement of the money
     happens between insurer and policy holder; AutoScope records the decision.)"""
-    claim = db.get(Claim, claim_id)
-    if claim is None or claim.insurer_id != insurer.id:
+    claim = db.scalar(
+        select(Claim)
+        .where(Claim.id == claim_id, Claim.insurer_id == insurer.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if claim is None:
         raise NotFound("Claim not found", code="claim_not_found")
     if claim.status in (ClaimStatus.APPROVED, ClaimStatus.REJECTED):
         raise UnprocessableEntity("This claim was already decided", code="already_decided")
