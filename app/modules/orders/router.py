@@ -43,7 +43,9 @@ def _order_out(db: Session, order: Order, user: User, tx=None) -> OrderOut:
     tx = tx or payments.get_transaction(db, order.transaction_id)
     buyer = order.buyer_id == user.id
     deadline = payments.cancel_deadline(tx)
-    can_cancel = buyer and service.ready_to_cancel(tx) and (deadline is None or utcnow() <= deadline)
+    can_cancel = (
+        buyer and service.ready_to_cancel(tx) and (deadline is None or utcnow() <= deadline)
+    )
     if can_cancel and tx.paid_at is None:
         can_cancel = not payments.payment_in_progress(db, tx.id)
     return OrderOut(
@@ -209,7 +211,9 @@ def purchase_vehicle(
         db.commit()
     else:
         payload = {"listing_id": str(listing_id), **body.model_dump(mode="json")}
-        result = run_idempotent(db, user.id, idempotency_key, "vehicle-purchase", payload, operation)
+        result = run_idempotent(
+            db, user.id, idempotency_key, "vehicle-purchase", payload, operation
+        )
     if created:
         service.publish_vehicle_purchase(result["id"], result["seller_id"], result["ref"])
     return result
@@ -224,7 +228,9 @@ def orders(
     cursor: str | None = None,
     db: Session = Depends(get_db),
 ) -> OrderPage:
-    rows, next_cursor = service.list_orders(db, user, as_seller=as_seller, limit=limit, cursor=cursor)
+    rows, next_cursor = service.list_orders(
+        db, user, as_seller=as_seller, limit=limit, cursor=cursor
+    )
     return OrderPage(items=[_order_out(db, row, user) for row in rows], next_cursor=next_cursor)
 
 

@@ -139,7 +139,11 @@ def test_cart_revision_and_order_actions_use_current_server_state(client, db, wo
         json={"same_city_fee_minor": 80000, "other_city_fee_minor": 120000},
         headers=seller_headers,
     )
-    body = {"delivery_address": "12 Allen Avenue", "delivery_city": "Lagos", "revision": cart["revision"]}
+    body = {
+        "delivery_address": "12 Allen Avenue",
+        "delivery_city": "Lagos",
+        "revision": cart["revision"],
+    }
     headers = {**buyer_headers, "Idempotency-Key": "reviewed-cart"}
     stale = client.post(f"{API}/checkout", json=body, headers=headers)
     assert stale.status_code == 409
@@ -157,14 +161,20 @@ def test_cart_revision_and_order_actions_use_current_server_state(client, db, wo
     order = paid_order.json()["orders"][0]
     assert order["amount_minor"] == 580000 and order["can_cancel"]
     assert client.post(f"{API}/checkout", json=body, headers=headers).json() == paid_order.json()
-    assert client.get(f"{API}/orders?as_seller=true", headers=auth_headers(s2)).json()["items"] == []
+    assert (
+        client.get(f"{API}/orders?as_seller=true", headers=auth_headers(s2)).json()["items"] == []
+    )
     path = f"{API}/orders/{order['id']}"
     _pay(client, buyer, order)
-    assert client.get(f"{API}/orders?as_seller=true", headers=seller_headers).json()["items"][0]["can_ship"]
+    assert client.get(f"{API}/orders?as_seller=true", headers=seller_headers).json()["items"][0][
+        "can_ship"
+    ]
     assert not client.get(path, headers=buyer_headers).json()["can_confirm_received"]
     payment = client.get(f"{API}/transactions/{order['ref']}", headers=buyer_headers).json()
     assert payment["order_id"] == order["id"]
-    client.post(f"{path}/ship", json={"tracking_note": "Delivered by courier"}, headers=seller_headers)
+    client.post(
+        f"{path}/ship", json={"tracking_note": "Delivered by courier"}, headers=seller_headers
+    )
     assert client.get(path, headers=buyer_headers).json()["can_confirm_received"]
     done = client.post(f"{path}/confirm-received", headers=buyer_headers).json()
     assert done["status"] == "delivered" and done["escrow_status"] == "held"

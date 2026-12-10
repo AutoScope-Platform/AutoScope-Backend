@@ -203,7 +203,13 @@ def cart_revision(groups: list[dict]) -> str:
             str(group["seller"].id),
             group["delivery_fee_minor"],
             sorted(
-                (str(listing.id), item.quantity, listing.price_minor, listing.stock, listing.status.value)
+                (
+                    str(listing.id),
+                    item.quantity,
+                    listing.price_minor,
+                    listing.stock,
+                    listing.status.value,
+                )
                 for item, listing in group["rows"]
             ),
         )
@@ -239,7 +245,11 @@ def checkout(
     }
     rows = [(item, locked.get(item.listing_id)) for item, _ in cart]
     for item, listing in rows:
-        if listing is None or listing.status != ListingStatus.LIVE or listing.type != ListingType.PART:
+        if (
+            listing is None
+            or listing.status != ListingStatus.LIVE
+            or listing.type != ListingType.PART
+        ):
             raise UnprocessableEntity(
                 "A part in your cart is no longer available", code="listing_unavailable"
             )
@@ -247,9 +257,13 @@ def checkout(
             raise UnprocessableEntity(
                 f"Only {listing.stock} of “{listing.title}” left", code="insufficient_stock"
             )
-    groups = cart_by_seller(db, [(item, listing) for item, listing in rows if listing], delivery_city)
+    groups = cart_by_seller(
+        db, [(item, listing) for item, listing in rows if listing], delivery_city
+    )
     if revision is not None and revision != cart_revision(groups):
-        raise Conflict("Your cart or delivery fees changed. Review the updated total.", code="cart_changed")
+        raise Conflict(
+            "Your cart or delivery fees changed. Review the updated total.", code="cart_changed"
+        )
     orders: list[Order] = []
     for group in groups:
         seller_id = group["seller"].id
@@ -342,7 +356,9 @@ def purchase_vehicle(
             raise UnprocessableEntity("That offer was not accepted", code="invalid_offer")
         price = offer.offer_minor
     if expected_price_minor is not None and expected_price_minor != price:
-        raise Conflict("The vehicle price changed. Review the updated listing.", code="price_changed")
+        raise Conflict(
+            "The vehicle price changed. Review the updated listing.", code="price_changed"
+        )
     tx = payments.create_transaction(
         db,
         kind=TransactionKind.VEHICLE_SALE,
@@ -444,9 +460,8 @@ def ready_to_receive(tx: Transaction) -> bool:
 
 
 def ready_to_cancel(tx: Transaction) -> bool:
-    return (
-        tx.status in (TxStatus.PENDING, TxStatus.CONFIRMED)
-        and (tx.paid_at is None or tx.escrow_status == EscrowStatus.HELD)
+    return tx.status in (TxStatus.PENDING, TxStatus.CONFIRMED) and (
+        tx.paid_at is None or tx.escrow_status == EscrowStatus.HELD
     )
 
 
@@ -510,7 +525,9 @@ def cancel_order(db: Session, user: User, order_id: uuid.UUID, reason: str | Non
             details={"deadline": deadline.isoformat()},
         )
     if tx.paid_at is None and payments.payment_in_progress(db, tx.id):
-        raise Conflict("Check the existing payment before cancelling this order", code="payment_in_progress")
+        raise Conflict(
+            "Check the existing payment before cancelling this order", code="payment_in_progress"
+        )
     payments.cancel_and_refund(db, tx, reason=reason or "Order cancelled")
     for item in order.items:
         listing = (
