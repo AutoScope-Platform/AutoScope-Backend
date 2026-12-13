@@ -1,0 +1,53 @@
+# Deploy to the staging virtual machine on Azure (see docs/VM_STAGING.md): run the CI checks,
+# then upload the commit over SSH, rebuild, restart and wait for /health/ready. Puts the
+# previous version back if the new one does not become healthy.
+#
+# One-time setup: docs/VM_STAGING.md, "Automatic deploys". Switched off until the repository
+# variable VM_DEPLOY_ENABLED is "true".
+#   - push to develop       -> staging
+#   - "Run workflow" button -> staging
+name: Deploy (staging VM)
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-vm-staging
+  cancel-in-progress: false  # never stop a deploy half-way through a restart
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    if: vars.VM_DEPLOY_ENABLED == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    needs: checks
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare the SSH key
+        env:
+          VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
+          VM_KNOWN_HOSTS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$VM_SSH_KEY" > ~/.ssh/vm_key
+          chmod 600 ~/.ssh/vm_key
+          if [ -n "$VM_KNOWN_HOSTS" ]; then printf '%s\n' "$VM_KNOWN_HOSTS" > ~/.ssh/vm_known_hosts; fi
+
+      - name: Deploy
+        env:
+          VM_HOST: ${{ vars.VM_HOST }}
+          SITE: ${{ vars.VM_SITE }}
+        run: |
+          export SSH_KEY="$HOME/.ssh/vm_key"
+          [ -f "$HOME/.ssh/vm_known_hosts" ] && export KNOWN_HOSTS="$HOME/.ssh/vm_known_hosts"
+          bash scripts/vm_ci_deploy.sh

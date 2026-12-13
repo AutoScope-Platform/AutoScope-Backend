@@ -47,6 +47,31 @@ The first run did the one-off setup: a `deploy` login on the VM for this compute
 (`~/.ssh/autoscope_vm`; the VM's own `azureuser` login is untouched), Docker, and the secrets.
 Another computer runs the same command and gets its own key the same way.
 
+## Automatic deploys (GitHub Actions)
+
+Every push to `develop` runs the CI checks and then deploys to the VM
+(`.github/workflows/deploy-vm.yml`, which runs `scripts/vm_ci_deploy.sh`): it uploads the commit
+over SSH, rebuilds, restarts and waits for `/health/ready`. If the new version does not become
+healthy, the previous code and image are put back (migrations already applied are not undone).
+The workflow also has a **Run workflow** button. `scripts/vm_deploy.sh` still works by hand.
+
+One-time setup, on a computer that can already deploy by hand (`az login` done, `~/.ssh/autoscope_vm`
+exists) and has the GitHub CLI signed in with admin rights on the repository (`gh auth login`):
+
+```bash
+bash scripts/setup_ci_deploy.sh
+```
+
+It makes a key used only by CI, authorises it on the VM, pins the VM's host key, and stores the
+key and settings in GitHub (environment `staging`: secrets `VM_SSH_KEY`, `VM_KNOWN_HOSTS`,
+variable `VM_HOST`; repository variable `VM_DEPLOY_ENABLED=true`). It also warns if port 22 is
+not open to GitHub's runners (their addresses change, so it must be open to the internet with
+key login only, or use a self-hosted runner). Run it again any time to rotate the CI key.
+Optional variable `VM_SITE` sets the API host name when it is not `<ip-with-dashes>.sslip.io`.
+
+The VM switches off at 11pm, so a deploy after that fails at "Reaching the VM": start the VM,
+then re-run the workflow from the Actions tab.
+
 ## Where things are on the VM
 
 | Path | What |
