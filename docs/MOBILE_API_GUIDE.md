@@ -253,6 +253,12 @@ Paystack's own page handles them.
 
 After a completed order, booking or job: `POST /reviews`. A provider replies with
 `POST /reviews/{review_id}/reply`. Ratings and reviews show on `GET /users/{user_id}/reviews`.
+The transaction detail includes `review_state` and, for the customer, the ID of
+their visible review. If the submit response is lost, reload the transaction to
+recover the posted review. `GET /reviews/{review_id}` returns a visible public
+review without the purchase reference. The provider's review list includes
+`distribution` with the count at each star rating. Signed-in users can flag
+a visible review with `POST /reports` and `target_type: "review"`.
 
 ## 14. Error codes worth handling
 

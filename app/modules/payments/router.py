@@ -69,6 +69,7 @@ from app.modules.payments.schemas import (
     VerifyOut,
     WalletOut,
 )
+from app.modules.reviews import service as reviews
 
 router = APIRouter(tags=["Payments"])
 
@@ -182,6 +183,7 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
         )
     elif tx.kind in (TransactionKind.PARTS_ORDER, TransactionKind.VEHICLE_SALE):
         order_id = db.scalar(select(Order.id).where(Order.transaction_id == tx.id))
+    review_state, review_id = reviews.transaction_review_state(db, tx, user)
     return TransactionDetailOut(
         **TransactionOut.model_validate(tx).model_dump(),
         can_pay=service.can_pay(tx, user),
@@ -189,6 +191,8 @@ def get_transaction(reference: str, user: CurrentUser, db: Session = Depends(get
         booking_id=booking_id,
         tow_job_id=tow_job_id,
         insurance_application_id=insurance_application_id,
+        review_state=review_state,
+        review_id=review_id,
     )
 
 

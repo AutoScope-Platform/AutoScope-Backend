@@ -10,6 +10,7 @@ Rules (FSD 3.11):
 from __future__ import annotations
 
 import uuid
+from typing import Literal
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -21,9 +22,11 @@ from app.core.db import utcnow
 from app.core.errors import Conflict, Forbidden, NotFound, UnprocessableEntity
 from app.core.events import publish
 from app.core.pagination import paginate_page
+from app.core.permissions import Capability, has_capability
 from app.modules.identity import service as identity
 from app.modules.identity.models import AccountStatus, User
 from app.modules.payments import service as payments
+from app.modules.payments.models import Transaction, TransactionKind
 from app.modules.reviews.models import (
     RatingSummary,
     Report,
@@ -32,6 +35,16 @@ from app.modules.reviews.models import (
     ReportTarget,
     Review,
     ReviewStatus,
+)
+
+ReviewState = Literal["unavailable", "eligible", "submitted", "removed"]
+REVIEW_PROMPT_KINDS = frozenset(
+    {
+        TransactionKind.PARTS_ORDER,
+        TransactionKind.VEHICLE_SALE,
+        TransactionKind.SERVICE_BOOKING,
+        TransactionKind.HAULAGE_JOB,
+    }
 )
 
 
@@ -54,6 +67,8 @@ def rating_summary_subquery():
 
 def _recompute_summary(db: Session, user_id: uuid.UUID) -> None:
     """Rebuild a provider's average from their visible reviews."""
+    scope = f"review-summary:{user_id}"
+    db.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(scope, 0))))
     db.flush()
     avg, count = db.execute(
         select(func.coalesce(func.avg(Review.rating), 0.0), func.count()).where(
@@ -68,6 +83,48 @@ def _recompute_summary(db: Session, user_id: uuid.UUID) -> None:
 # ======================================================================================
 # Reviews
 # ======================================================================================
+def transaction_review_state(
+    db: Session, tx: Transaction, viewer: User
+) -> tuple[ReviewState, uuid.UUID | None]:
+    if (
+        tx.kind not in REVIEW_PROMPT_KINDS
+        or tx.customer_id != viewer.id
+        or tx.provider_id is None
+        or tx.completed_at is None
+        or not has_capability(viewer.active_roles, Capability.REVIEW)
+    ):
+        return "unavailable", None
+    review = db.scalar(
+        select(Review).where(Review.transaction_ref == tx.ref, Review.author_id == viewer.id)
+    )
+    if review is None:
+        return "eligible", None
+    if review.status != ReviewStatus.VISIBLE:
+        return "removed", None
+    return "submitted", review.id
+
+
+def get_visible_review(db: Session, review_id: uuid.UUID) -> Review:
+    review = db.get(Review, review_id)
+    if review is None or review.status != ReviewStatus.VISIBLE:
+        raise NotFound("Review not found", code="review_not_found")
+    return review
+
+
+def rating_distribution(db: Session, user_id: uuid.UUID) -> dict[int, int]:
+    counts = dict(
+        db.execute(
+            select(Review.rating, func.count())
+            .where(
+                Review.target_id == user_id,
+                Review.status == ReviewStatus.VISIBLE,
+            )
+            .group_by(Review.rating)
+        ).all()
+    )
+    return {stars: counts.get(stars, 0) for stars in range(1, 6)}
+
+
 def create_review(
     db: Session, author: User, transaction_ref: str, rating: int, comment: str | None
 ) -> Review:
@@ -98,12 +155,24 @@ def create_review(
 
 
 def reply_to_review(db: Session, provider: User, review_id: uuid.UUID, reply: str) -> Review:
-    review = db.get(Review, review_id)
-    if review is None or review.status != ReviewStatus.VISIBLE or review.target_id != provider.id:
+    review = db.scalar(
+        select(Review)
+        .where(
+            Review.id == review_id,
+            Review.target_id == provider.id,
+            Review.status == ReviewStatus.VISIBLE,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if review is None:
         raise NotFound("Review not found", code="review_not_found")
     if review.reply:
         raise Conflict("You already replied to this review", code="already_replied")
-    review.reply, review.replied_at = reply.strip(), utcnow()
+    text = reply.strip()
+    if not text:
+        raise UnprocessableEntity("Enter a reply", code="empty_reply")
+    review.reply, review.replied_at = text, utcnow()
     db.commit()
     return review
 
@@ -114,7 +183,10 @@ def list_reviews(
     """Visible reviews about a provider, newest first (public)."""
     stmt = select(Review).where(Review.target_id == user_id, Review.status == ReviewStatus.VISIBLE)
     return paginate_page(
-        db, stmt.order_by(Review.created_at.desc()), page=page, page_size=page_size
+        db,
+        stmt.order_by(Review.created_at.desc(), Review.id.desc()),
+        page=page,
+        page_size=page_size,
     )
 
 
@@ -132,7 +204,10 @@ def _target_exists(db: Session, target_type: ReportTarget, target_id: uuid.UUID)
     # Imported here to keep reviews independent of catalog at import time.
     from app.modules.catalog.models import Listing  # noqa: PLC0415
 
-    model = {ReportTarget.LISTING: Listing, ReportTarget.REVIEW: Review, ReportTarget.ACCOUNT: User}
+    if target_type == ReportTarget.REVIEW:
+        review = db.get(Review, target_id)
+        return review is not None and review.status == ReviewStatus.VISIBLE
+    model = {ReportTarget.LISTING: Listing, ReportTarget.ACCOUNT: User}
     return db.get(model[target_type], target_id) is not None
 
 
@@ -221,7 +296,7 @@ def _take_action(db: Session, report: Report, *, admin: User, ip: str | None) ->
     if report.target_type == ReportTarget.LISTING:
         catalog.suspend_listing(db, report.target_id, reason=reason, admin=admin, ip=ip)
     elif report.target_type == ReportTarget.REVIEW:
-        review = db.get(Review, report.target_id)
+        review = db.get(Review, report.target_id, with_for_update=True)
         if review:
             review.status = ReviewStatus.REMOVED
             _recompute_summary(db, review.target_id)

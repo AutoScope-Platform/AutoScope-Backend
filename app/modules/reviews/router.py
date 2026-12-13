@@ -21,6 +21,7 @@ from app.modules.reviews.schemas import (
     ReportOut,
     ReportPage,
     ResolveReportIn,
+    ReviewDetailOut,
     ReviewIn,
     ReviewOut,
     ReviewPage,
@@ -68,9 +69,35 @@ def provider_reviews(
 ) -> ReviewPage:
     rows, total = service.list_reviews(db, user_id, page=page, page_size=page_size)
     names = service.author_names(db, rows)
-    average, count = service.ratings_for(db, [user_id]).get(user_id, (0.0, 0))
+    distribution = service.rating_distribution(db, user_id)
+    count = sum(distribution.values())
+    average = (
+        round(sum(stars * reviews for stars, reviews in distribution.items()) / count, 1)
+        if count
+        else 0.0
+    )
     return ReviewPage(
-        items=[_review_out(r, names) for r in rows], total=total, average=average, count=count
+        items=[_review_out(r, names) for r in rows],
+        total=total,
+        average=average,
+        count=count,
+        distribution=distribution,
+    )
+
+
+@router.get(
+    "/reviews/{review_id}",
+    response_model=ReviewDetailOut,
+    summary="One visible review (public)",
+    responses=error_responses(404),
+)
+def review_detail(review_id: uuid.UUID, db: Session = Depends(get_db)):
+    review = service.get_visible_review(db, review_id)
+    return ReviewDetailOut(
+        **_review_out(review, service.author_names(db, [review])).model_dump(
+            exclude={"transaction_ref"}
+        ),
+        provider_id=review.target_id,
     )
 
 
@@ -78,7 +105,7 @@ def provider_reviews(
     "/reviews/{review_id}/reply",
     response_model=ReviewOut,
     summary="Reply publicly to a review about me",
-    responses=error_responses(404, 409),
+    responses=error_responses(404, 409, 422),
 )
 def reply(review_id: uuid.UUID, body: ReplyIn, user: CurrentUser, db: Session = Depends(get_db)):
     review = service.reply_to_review(db, user, review_id, body.reply)

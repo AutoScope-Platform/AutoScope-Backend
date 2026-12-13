@@ -136,3 +136,84 @@ def test_reporting_an_account_suspends_it_on_action(client, db, sale):
     assert (
         client.post(f"{API}/reports", json=nobody, headers=auth_headers(buyer)).status_code == 404
     )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        TransactionKind.PARTS_ORDER,
+        TransactionKind.VEHICLE_SALE,
+        TransactionKind.SERVICE_BOOKING,
+        TransactionKind.HAULAGE_JOB,
+        TransactionKind.POLICY_PURCHASE,
+    ],
+)
+def test_transaction_review_state_uses_completion_and_owner(client, db, sale, kind):
+    buyer, provider, _ = sale
+    tx = payments.create_transaction(
+        db,
+        kind=kind,
+        customer_id=buyer.id,
+        provider_id=provider.id,
+        amount_minor=5000,
+    )
+    db.commit()
+    path = f"{API}/transactions/{tx.ref}"
+    customer_headers = auth_headers(buyer)
+    assert client.get(path, headers=customer_headers).json()["review_state"] == "unavailable"
+    payments.mark_completed(db, tx)
+    db.commit()
+    expected = "unavailable" if kind == TransactionKind.POLICY_PURCHASE else "eligible"
+    assert client.get(path, headers=customer_headers).json()["review_state"] == expected
+    assert client.get(path, headers=auth_headers(provider)).json()["review_state"] == "unavailable"
+    assert client.get(path, headers=auth_headers(make_user(db))).status_code == 403
+    if expected == "eligible":
+        request = {"transaction_ref": tx.ref, "rating": 4}
+        first = client.post(f"{API}/reviews", json=request, headers=customer_headers)
+        assert first.status_code == 201
+        repeat = client.post(f"{API}/reviews", json=request, headers=customer_headers)
+        assert repeat.status_code == 409
+        current = client.get(path, headers=customer_headers).json()
+        assert current["review_state"] == "submitted" and current["review_id"] == first.json()["id"]
+
+
+def test_public_review_detail_and_removal(client, db, sale):
+    buyer, provider, tx = sale
+    payments.mark_completed(db, tx)
+    db.commit()
+    review = client.post(
+        f"{API}/reviews",
+        json={"transaction_ref": tx.ref, "rating": 3, "comment": "Review text"},
+        headers=auth_headers(buyer),
+    ).json()
+    detail_path = f"{API}/reviews/{review['id']}"
+    detail = client.get(detail_path).json()
+    assert detail["provider_id"] == str(provider.id) and detail["rating"] == 3
+    assert "transaction_ref" not in detail and "author_id" not in detail
+    assert (
+        client.post(
+            f"{detail_path}/reply", json={"reply": "   "}, headers=auth_headers(provider)
+        ).status_code
+        == 422
+    )
+    listing = f"{API}/users/{provider.id}/reviews"
+    assert client.get(listing).json()["distribution"] == {"1": 0, "2": 0, "3": 1, "4": 0, "5": 0}
+
+    report = client.post(
+        f"{API}/reports",
+        json={"target_type": "review", "target_id": review["id"], "reason": "abusive_content"},
+        headers=auth_headers(make_user(db)),
+    )
+    assert report.status_code == 201
+    resolve = client.post(
+        f"{API}/admin/reports/{report.json()['id']}/resolve",
+        json={"action": True},
+        headers=auth_headers(make_user(db, Role.SUPPORT)),
+    )
+    assert resolve.status_code == 200
+    assert client.get(detail_path).status_code == 404
+    page = client.get(listing).json()
+    assert page["count"] == page["total"] == 0 and page["average"] == 0
+    assert sum(page["distribution"].values()) == 0
+    tx_status = client.get(f"{API}/transactions/{tx.ref}", headers=auth_headers(buyer)).json()
+    assert tx_status["review_state"] == "removed" and tx_status["review_id"] is None

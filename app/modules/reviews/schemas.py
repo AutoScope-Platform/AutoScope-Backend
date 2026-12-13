@@ -22,12 +22,11 @@ class ReplyIn(BaseModel):
     reply: str = Field(min_length=1, max_length=1000)
 
 
-class ReviewOut(BaseModel):
+class PublicReviewOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
     author_name: str = ""
-    transaction_ref: str
     rating: int
     comment: str | None
     reply: str | None
@@ -35,11 +34,20 @@ class ReviewOut(BaseModel):
     created_at: datetime
 
 
+class ReviewOut(PublicReviewOut):
+    transaction_ref: str
+
+
+class ReviewDetailOut(PublicReviewOut):
+    provider_id: uuid.UUID
+
+
 class ReviewPage(BaseModel):
     items: list[ReviewOut]
     total: int
     average: float
     count: int
+    distribution: dict[int, int]
 
 
 class ReportIn(BaseModel):

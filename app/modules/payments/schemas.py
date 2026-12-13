@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
@@ -50,6 +51,8 @@ class TransactionDetailOut(TransactionOut):
     booking_id: uuid.UUID | None = None
     tow_job_id: uuid.UUID | None = None
     insurance_application_id: uuid.UUID | None = None
+    review_state: Literal["unavailable", "eligible", "submitted", "removed"] = "unavailable"
+    review_id: uuid.UUID | None = None
 
 
 class TransactionPage(BaseModel):
