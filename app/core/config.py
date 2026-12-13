@@ -63,6 +63,10 @@ class Settings(BaseSettings):
     refresh_token_days: int = 30
     otp_ttl_minutes: int = 10
     otp_max_attempts: int = 5
+    # Send verification / sign-in / reset codes by SMS when the person has a phone number.
+    # Turn off while the SMS sender ID is not approved: codes then go by e-mail only, and a
+    # sign-up needs an e-mail address. Turn on again once Termii has approved the sender.
+    otp_sms_enabled: bool = True
     # Failed password attempts before an account is temporarily locked.
     login_max_failures: int = 5
     # Business accounts and admins must pass a second factor (FR-1.6).

@@ -137,11 +137,15 @@ def _find_user(db: Session, identifier: str) -> User | None:
 
 
 def _contact_for(user: User) -> tuple[str, str]:
-    """Where to send a code: the phone if there is one, otherwise the email."""
-    if user.phone:
+    """Where to send a code: the phone if there is one and SMS codes are on, else the email."""
+    if user.phone and get_settings().otp_sms_enabled:
         return "phone", user.phone
-    assert user.email is not None  # registration guarantees one of the two
-    return "email", user.email
+    if user.email:
+        return "email", user.email
+    raise UnprocessableEntity(
+        "Add an email address to your account to receive verification codes",
+        code="otp_no_channel",
+    )
 
 
 # ======================================================================================
@@ -352,6 +356,11 @@ def register(db: Session, data: RegisterIn, *, ip: str | None, client: str | Non
     """Create an account and send the verification code (FR-1.1, FR-1.3)."""
     email = data.email.lower() if data.email else None
     phone = normalize_phone(data.phone) if data.phone else None
+    if not email and not get_settings().otp_sms_enabled:
+        raise BadRequest(
+            "Enter an email address: verification codes are sent by email for now",
+            code="email_required",
+        )
     conditions = []
     if email:
         conditions.append(User.email == email)

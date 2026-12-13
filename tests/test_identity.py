@@ -525,3 +525,30 @@ def test_login_is_rate_limited(client, monkeypatch):
         monkeypatch.setenv("RATE_LIMIT_ENABLED", "false")
         get_settings.cache_clear()
         reset_counters()
+
+
+# --- E-mail-only codes while the SMS sender ID is not approved (OTP_SMS_ENABLED=false) ---
+@pytest.fixture
+def sms_otp_off(monkeypatch):
+    monkeypatch.setenv("OTP_SMS_ENABLED", "false")
+    get_settings.cache_clear()
+    yield
+    monkeypatch.delenv("OTP_SMS_ENABLED")
+    get_settings.cache_clear()
+
+
+def test_codes_go_to_email_even_with_a_phone_when_sms_is_off(client, sms_otp_off):
+    r = client.post("/api/v1/auth/register", json=register_payload(phone="0803 123 4567"))
+    assert r.status_code == 201 and r.json()["verification_sent_to"] == "email"
+    assert mock.OUTBOX[-1].channel == "email" and mock.OUTBOX[-1].to == "ada@example.com"
+    # The app confirms with the address the code went to.
+    r = client.post("/api/v1/auth/otp/verify", json={"identifier": "ada@example.com", "code": OTP})
+    assert r.status_code == 200
+
+
+def test_signup_needs_an_email_when_sms_is_off(client, sms_otp_off):
+    r = client.post(
+        "/api/v1/auth/register", json=register_payload(email=None, phone="0803 123 4567")
+    )
+    assert r.status_code == 400 and r.json()["error"]["code"] == "email_required"
+    assert mock.OUTBOX == []

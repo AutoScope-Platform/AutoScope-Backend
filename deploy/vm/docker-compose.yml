@@ -39,6 +39,9 @@ services:
       LOCAL_STORAGE_DIR: /data/uploads
       RUN_MIGRATIONS: "true"          # one API instance, so it migrates on start
       WEB_CONCURRENCY: "2"
+      # Codes go by e-mail until Termii approves the SMS sender ID; then set
+      # OTP_SMS_ENABLED=true in /opt/autoscope/.env and run `docker compose up -d`.
+      OTP_SMS_ENABLED: ${OTP_SMS_ENABLED:-false}
       FORWARDED_ALLOW_IPS: "*"        # only Caddy can reach the API, so trust its headers
     expose: ["8000"]
     healthcheck:
