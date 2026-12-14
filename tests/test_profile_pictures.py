@@ -63,7 +63,12 @@ def test_vendor_logo_shows_on_listings_and_mechanics(client, db, dealer):
     created = client.post(
         f"{API}/listings",
         headers=auth_headers(dealer),
-        json={"type": "vehicle", "title": "2018 Toyota Camry", "price_minor": 9_800_000_00},
+        json={
+            "type": "vehicle",
+            "title": "2018 Toyota Camry",
+            "price_minor": 9_800_000_00,
+            "attributes": {"make": "Toyota", "model": "Camry", "year": 2018, "mileage_km": 64000},
+        },
     ).json()
     client.post(
         f"{API}/admin/listings/{created['id']}/decision",
