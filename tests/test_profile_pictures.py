@@ -32,7 +32,8 @@ def test_upload_replace_and_remove_a_profile_photo(client, db):
     first = _upload(client, user, "photo", JPEG)
     assert first.status_code == 200, first.text
     url = first.json()["photo_url"]
-    assert url and client.get(url).content == JPEG  # the time-limited link works
+    served = client.get(url)  # the time-limited link works, and says it is an image
+    assert served.content == JPEG and served.headers["content-type"] == "image/jpeg"
 
     db.refresh(user)
     old_key = user.photo_key
@@ -76,7 +77,8 @@ def test_vendor_logo_shows_on_listings_and_mechanics(client, db, dealer):
         headers=auth_headers(admin),
     )
     listing = client.get(f"{API}/listings/{created['id']}").json()
-    assert client.get(listing["seller"]["logo_url"]).content == PNG
+    logo = client.get(listing["seller"]["logo_url"])
+    assert logo.content == PNG and logo.headers["content-type"] == "image/png"
 
     # A mechanic without a logo falls back to the profile photo.
     mech = make_user(db, Role.MECHANIC, kyc=KycStatus.APPROVED, business_name="Ola Motors")
