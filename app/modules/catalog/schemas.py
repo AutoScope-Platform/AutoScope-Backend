@@ -149,6 +149,9 @@ class SellerOut(BaseModel):
     verified: bool = Field(description="Identity verification (KYC) approved.")
     rating: float = 0.0
     review_count: int = 0
+    logo_url: str | None = Field(
+        None, description="Time-limited link to the business logo (or photo)."
+    )
 
 
 class ImageOut(BaseModel):
@@ -208,6 +211,15 @@ class MechanicOut(BaseModel):
     from_price_minor: int = Field(description="Cheapest matching service, in kobo.")
     services: int = Field(description="Number of matching live services.")
     distance_km: float | None = Field(None, description="Nearest service, when searching near.")
+    latitude: float | None = Field(
+        None,
+        description="Map pin: where the mechanic offers the matching service (the nearest one "
+        "when searching near `lat`/`lng`).",
+    )
+    longitude: float | None = None
+    logo_url: str | None = Field(
+        None, description="Time-limited link to the business logo (or photo)."
+    )
 
 
 class MechanicPage(BaseModel):

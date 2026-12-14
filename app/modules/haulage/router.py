@@ -78,7 +78,8 @@ def _out(db: Session, job: HaulageJob, user: User, tx=None) -> JobOut:
         created_at=job.created_at, paid_at=tx.paid_at,
         pickup=PlaceIn(latitude=job.pickup_lat, longitude=job.pickup_lng, address=job.pickup_address),
         drop=PlaceIn(latitude=job.drop_lat, longitude=job.drop_lng, address=job.drop_address),
-        provider_name=provider.display_name if provider else None, actions=actions,
+        provider_name=provider.display_name if provider else None,
+        provider_logo_url=provider.vendor_image_url if provider else None, actions=actions,
     )  # fmt: skip
 
 
@@ -222,6 +223,8 @@ def offers(user: User = Provider, db: Session = Depends(get_db)) -> list[OfferOu
             offer_id=o.id, job_id=j.id, is_sos=j.is_sos, distance_to_pickup_m=o.distance_m,
             pickup_address=j.pickup_address, drop_address=j.drop_address, fare_minor=j.fare_minor,
             expires_at=o.expires_at,
+            pickup=PlaceIn(latitude=j.pickup_lat, longitude=j.pickup_lng, address=j.pickup_address),
+            drop=PlaceIn(latitude=j.drop_lat, longitude=j.drop_lng, address=j.drop_address),
         )
         for o, j in service.list_offers(db, user)
     ]  # fmt: skip

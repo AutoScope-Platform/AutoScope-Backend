@@ -30,6 +30,9 @@ class CartSellerOut(BaseModel):
 
     seller_id: uuid.UUID
     seller_name: str
+    seller_logo_url: str | None = Field(
+        None, description="Time-limited link to the business logo (or photo)."
+    )
     subtotal_minor: int
     delivery_fee_minor: int
     free_delivery_over_minor: int | None = Field(

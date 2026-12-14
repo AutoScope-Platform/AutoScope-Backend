@@ -86,7 +86,7 @@ def _listings_out(db: Session, rows: list[Listing], viewer: User | None) -> list
                 seller=SellerOut(
                     id=seller.id, name=seller.display_name, city=seller.city,
                     verified=seller.kyc_status == KycStatus.APPROVED,
-                    rating=avg, review_count=count,
+                    rating=avg, review_count=count, logo_url=seller.vendor_image_url,
                 ),
                 disclosure=insurance_disclosure(seller.display_name) if r.type == ListingType.INSURANCE_PRODUCT else None,
                 video_url=service.video_url(r),
@@ -273,6 +273,9 @@ def mechanics(
                 rating=i["rating"], review_count=i["review_count"],
                 from_price_minor=i["from_price_minor"], services=i["services"],
                 distance_km=i["distance_km"],
+                latitude=i["pin"][0] if i["pin"] else None,
+                longitude=i["pin"][1] if i["pin"] else None,
+                logo_url=i["user"].vendor_image_url,
             )
             for i in items
         ],

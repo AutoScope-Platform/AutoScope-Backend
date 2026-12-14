@@ -217,6 +217,10 @@ class UserOut(BaseModel):
     )
     created_at: datetime
     last_active_at: datetime | None
+    photo_url: str | None = Field(None, description="Time-limited link to the profile photo.")
+    logo_url: str | None = Field(
+        None, description="Business accounts: time-limited link to the business logo."
+    )
 
 
 class MeOut(UserOut):

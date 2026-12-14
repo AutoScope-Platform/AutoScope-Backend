@@ -95,6 +95,7 @@ def get_cart(
     sellers = [
         CartSellerOut(
             seller_id=g["seller"].id, seller_name=g["seller"].display_name,
+            seller_logo_url=g["seller"].vendor_image_url,
             subtotal_minor=g["subtotal_minor"], delivery_fee_minor=g["delivery_fee_minor"],
             free_delivery_over_minor=g["free_delivery_over_minor"],
         )

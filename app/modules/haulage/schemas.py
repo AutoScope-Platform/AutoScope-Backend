@@ -62,6 +62,9 @@ class JobOut(BaseModel):
     drop: PlaceIn | None = None
     paid_at: datetime | None = None
     provider_name: str | None = None
+    provider_logo_url: str | None = Field(
+        None, description="Time-limited link to the business logo (or photo)."
+    )
     actions: list[str] = Field(default_factory=list)
 
 
@@ -105,6 +108,8 @@ class OfferOut(BaseModel):
     drop_address: str
     fare_minor: int
     expires_at: datetime
+    pickup: PlaceIn = Field(description="Map pin for the pickup, so the driver sees it first.")
+    drop: PlaceIn = Field(description="Map pin for the drop-off.")
 
 
 class CancelIn(BaseModel):

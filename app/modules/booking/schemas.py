@@ -118,6 +118,9 @@ class BookingOut(BaseModel):
     paid_at: datetime | None = None
     customer_name: str | None = None
     mechanic_name: str | None = None
+    mechanic_logo_url: str | None = Field(
+        None, description="Time-limited link to the business logo (or photo)."
+    )
     quote_revision: str | None = None
     actions: list[str] = Field(default_factory=list)
     customer_id: uuid.UUID
