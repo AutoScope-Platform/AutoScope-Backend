@@ -552,3 +552,45 @@ def test_signup_needs_an_email_when_sms_is_off(client, sms_otp_off):
     )
     assert r.status_code == 400 and r.json()["error"]["code"] == "email_required"
     assert mock.OUTBOX == []
+
+
+# --- Demo accounts keep the fixed code when a real e-mail service is on (staging) --------
+@pytest.fixture
+def real_email(monkeypatch):
+    """A real e-mail driver that records what it would send."""
+    sent = []
+
+    class Recorder:
+        def send(self, to, subject, body, html=None):
+            sent.append(to)
+
+    monkeypatch.setenv("EMAIL_DRIVER", "smtp")
+    get_settings.cache_clear()
+    monkeypatch.setattr(registry, "get_email", lambda: Recorder())
+    yield sent
+    monkeypatch.delenv("EMAIL_DRIVER")
+    get_settings.cache_clear()
+
+
+def test_demo_addresses_keep_the_fixed_code_and_are_not_emailed(client, real_email):
+    r = client.post("/api/v1/auth/register", json=register_payload(email="tolu@demo.ng"))
+    assert r.status_code == 201
+    assert real_email == []
+    r = client.post("/api/v1/auth/otp/verify", json={"identifier": "tolu@demo.ng", "code": OTP})
+    assert r.status_code == 200
+
+
+def test_real_addresses_get_a_random_code_by_email(client, real_email):
+    r = client.post("/api/v1/auth/register", json=register_payload())
+    assert r.status_code == 201 and real_email == ["ada@example.com"]
+    r = client.post("/api/v1/auth/otp/verify", json={"identifier": "ada@example.com", "code": OTP})
+    assert r.status_code == 400 and r.json()["error"]["code"] == "invalid_otp"
+
+
+def test_demo_domains_are_ignored_in_production(monkeypatch):
+    monkeypatch.setattr(
+        service,
+        "get_settings",
+        lambda: type("S", (), {"is_production": True, "otp_test_email_domains": "demo.ng"})(),
+    )
+    assert service._is_test_address("email", "kunle@demo.ng") is False

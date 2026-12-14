@@ -67,6 +67,10 @@ class Settings(BaseSettings):
     # Turn off while the SMS sender ID is not approved: codes then go by e-mail only, and a
     # sign-up needs an e-mail address. Turn on again once Termii has approved the sender.
     otp_sms_enabled: bool = True
+    # Outside production only: e-mail addresses on these domains (the seeded demo and staff
+    # accounts, whose addresses do not exist) always get `mock_otp_code` and are never
+    # e-mailed, so they keep working on staging once a real e-mail service is switched on.
+    otp_test_email_domains: str = "demo.ng,autoscope.ng"
     # Failed password attempts before an account is temporarily locked.
     login_max_failures: int = 5
     # Business accounts and admins must pass a second factor (FR-1.6).

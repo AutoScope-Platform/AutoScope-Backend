@@ -148,6 +148,16 @@ def _contact_for(user: User) -> tuple[str, str]:
     )
 
 
+def _is_test_address(channel: str, destination: str) -> bool:
+    """Outside production, the demo accounts (e.g. kunle@demo.ng) keep the fixed code and
+    are never e-mailed: their addresses do not exist, and the apps are tested with them."""
+    settings = get_settings()
+    if settings.is_production or channel != "email":
+        return False
+    domains = {d.strip().lower() for d in settings.otp_test_email_domains.split(",") if d.strip()}
+    return destination.rsplit("@", 1)[-1].lower() in domains
+
+
 # ======================================================================================
 # 2. One-time codes (OTP)
 # ======================================================================================
@@ -184,8 +194,9 @@ def _issue_otp(db: Session, user: User, purpose: OtpPurpose, *, reuse_pending: b
     ):
         old.consumed_at = now
 
-    mock_delivery = (settings.sms_driver if channel == "phone" else settings.email_driver) == "mock"
-    code = settings.mock_otp_code if mock_delivery else new_otp_code()
+    driver = settings.sms_driver if channel == "phone" else settings.email_driver
+    test_address = _is_test_address(channel, destination)
+    code = settings.mock_otp_code if driver == "mock" or test_address else new_otp_code()
     otp = OtpCode(
         user_id=user.id,
         purpose=purpose,
@@ -198,6 +209,8 @@ def _issue_otp(db: Session, user: User, purpose: OtpPurpose, *, reuse_pending: b
     otp.code_hash = hash_otp(code, str(otp.id))
 
     message = f"Your AutoScope code is {code}. It expires in {settings.otp_ttl_minutes} minutes."
+    if test_address and driver != "mock":
+        return channel  # a demo address while a real e-mail service is on: nothing to send
     try:
         if channel == "phone":
             registry.get_sms().send(destination, message)
