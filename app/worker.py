@@ -15,7 +15,9 @@ Schedule (UTC unless noted):
 from __future__ import annotations
 
 import logging
+import os
 import ssl
+import tempfile
 from collections.abc import Callable
 from typing import Any
 
@@ -112,6 +114,11 @@ def policy_lifecycle() -> dict[str, int]:
     return _run(service.run_policy_lifecycle)
 
 
+# Beat keeps its "last run" file in the temp folder: the container runs as a non-root user
+# that cannot write to /app, and beat refuses to start when it cannot open the file.
+celery_app.conf.beat_schedule_filename = os.path.join(
+    tempfile.gettempdir(), "autoscope-celerybeat-schedule"
+)
 celery_app.conf.beat_schedule = {
     "haulage-redispatch": {"task": "haulage.redispatch", "schedule": 60.0},
     "announcements": {"task": "notifications.send_due", "schedule": 60.0},
