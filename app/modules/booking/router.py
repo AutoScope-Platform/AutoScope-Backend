@@ -86,6 +86,7 @@ def _out(db: Session, booking: Booking, user: User, tx=None) -> BookingOut:
         id=booking.id, transaction_id=tx.id, ref=tx.ref, status=tx.status,
         escrow_status=tx.escrow_status, amount_minor=tx.amount_minor, payment_due=tx.payment_due,
         paid_at=tx.paid_at, customer_name=customer.display_name, mechanic_name=mechanic.display_name,
+        mechanic_logo_url=mechanic.vendor_image_url,
         actions=actions, quote_revision=service.quote_revision(booking, tx) if tx.status == TxStatus.QUOTE_SENT else None,
         customer_id=booking.customer_id, mechanic_id=booking.mechanic_id,
         vehicle_id=booking.vehicle_id, service_title=booking.service_title,

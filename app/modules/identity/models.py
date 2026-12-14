@@ -59,6 +59,9 @@ class User(UUIDPrimaryKey, Timestamps, Base):
     last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Set when the person asks for erasure; personal fields are anonymised (FSD 5.7).
     erased_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Storage keys of the profile photo and (business accounts) the business logo.
+    photo_key: Mapped[str | None] = mapped_column(String(300))
+    logo_key: Mapped[str | None] = mapped_column(String(300))
 
     roles: Mapped[list[UserRole]] = relationship(
         back_populates="user", cascade="all, delete-orphan", lazy="selectin"
@@ -73,11 +76,34 @@ class User(UUIDPrimaryKey, Timestamps, Base):
         return self.business_name or self.full_name
 
     @property
+    def photo_url(self) -> str | None:
+        """Time-limited link to the profile photo (private storage, never a permanent URL)."""
+        return _file_url(self.photo_key)
+
+    @property
+    def logo_url(self) -> str | None:
+        """Time-limited link to the business logo."""
+        return _file_url(self.logo_key)
+
+    @property
+    def vendor_image_url(self) -> str | None:
+        """What the apps show next to a seller or provider: the logo, else the photo."""
+        return _file_url(self.logo_key or self.photo_key)
+
+    @property
     def active_roles(self) -> list[Role]:
         return [r.role for r in self.roles if r.active]
 
     def has_role(self, *roles: Role) -> bool:
         return any(r in roles for r in self.active_roles)
+
+
+def _file_url(key: str | None) -> str | None:
+    if not key:
+        return None
+    from app.integrations import registry  # noqa: PLC0415 - avoids an import cycle
+
+    return registry.get_storage().url(key)
 
 
 class UserRole(UUIDPrimaryKey, Timestamps, Base):

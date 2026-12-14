@@ -10,7 +10,7 @@ from app.core.errors import error_responses
 from app.core.permissions import Capability, has_capability
 from app.core.ratelimit import client_ip, rate_limit
 from app.modules.identity import service
-from app.modules.identity.deps import CurrentUser
+from app.modules.identity.deps import CurrentUser, user_rate_limit
 from app.modules.identity.models import KycDocType
 from app.modules.identity.schemas import (
     AddRoleIn,
@@ -236,6 +236,45 @@ def update_me(body: ProfileUpdateIn, user: CurrentUser, db: Session = Depends(ge
             db, user, full_name=body.full_name, business_name=body.business_name, city=body.city
         )
     )
+
+
+@router.put(
+    "/me/photo",
+    response_model=MeOut,
+    summary="Upload my profile photo (JPEG, PNG or WebP, up to 5 MB)",
+    responses=error_responses(400, 401, 429),
+    dependencies=[Depends(user_rate_limit("profile-picture", 20, 60))],
+)
+async def upload_photo(
+    user: CurrentUser, file: UploadFile = File(...), db: Session = Depends(get_db)
+) -> MeOut:
+    """Replaces any earlier photo. The link in `photo_url` is time-limited: re-read it."""
+    return me_out(service.set_picture(db, user, "photo", await file.read()))
+
+
+@router.delete("/me/photo", response_model=MeOut, summary="Remove my profile photo")
+def delete_photo(user: CurrentUser, db: Session = Depends(get_db)) -> MeOut:
+    return me_out(service.remove_picture(db, user, "photo"))
+
+
+@router.put(
+    "/me/logo",
+    response_model=MeOut,
+    summary="Upload my business logo (business accounts; JPEG, PNG or WebP, up to 5 MB)",
+    responses=error_responses(400, 401, 403, 429),
+    dependencies=[Depends(user_rate_limit("profile-picture", 20, 60))],
+)
+async def upload_logo(
+    user: CurrentUser, file: UploadFile = File(...), db: Session = Depends(get_db)
+) -> MeOut:
+    """Shown next to the business on listings, the mechanics list and the cart. A square
+    image works best. Replaces any earlier logo."""
+    return me_out(service.set_picture(db, user, "logo", await file.read()))
+
+
+@router.delete("/me/logo", response_model=MeOut, summary="Remove my business logo")
+def delete_logo(user: CurrentUser, db: Session = Depends(get_db)) -> MeOut:
+    return me_out(service.remove_picture(db, user, "logo"))
 
 
 @router.post(

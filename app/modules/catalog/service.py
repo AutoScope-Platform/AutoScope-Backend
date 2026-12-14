@@ -777,6 +777,7 @@ def mechanic_directory(
     else:
         stmt = stmt.order_by(*by_rating)
     rows = db.execute(stmt.limit(page_size).offset((max(page, 1) - 1) * page_size)).all()
+    pins = _mechanic_pins(db, [u.id for u, *_ in rows], services, near)
     return [
         {
             "user": u,
@@ -785,9 +786,37 @@ def mechanic_directory(
             "from_price_minor": price,
             "services": n,
             "distance_km": round(dist / 1000, 1) if dist is not None else None,
+            "pin": pins.get(u.id),
         }
         for u, price, n, dist, avg, count in rows
     ], total
+
+
+def _mechanic_pins(
+    db: Session, mechanic_ids: list[uuid.UUID], services, near: tuple[float, float] | None
+) -> dict[uuid.UUID, tuple[float, float]]:
+    """A map pin for each mechanic: the location of a matching live service.
+
+    Mechanics have no separate workshop address: each service listing carries its own
+    location. The pin is the nearest matching service when searching near a point,
+    otherwise the oldest one, so it stays put between requests.
+    """
+    if not mechanic_ids:
+        return {}
+    pinned = (
+        services.with_only_columns(Listing.seller_id, Listing.latitude, Listing.longitude)
+        .where(Listing.seller_id.in_(mechanic_ids))
+        .where(Listing.latitude.is_not(None), Listing.longitude.is_not(None))
+    )
+    if near:
+        point = func.ST_GeogFromText(f"SRID=4326;POINT({near[1]} {near[0]})")
+        pinned = pinned.order_by(func.ST_Distance(Listing.location, point))
+    else:
+        pinned = pinned.order_by(Listing.created_at, Listing.id)
+    pins: dict[uuid.UUID, tuple[float, float]] = {}
+    for seller_id, lat, lng in db.execute(pinned):
+        pins.setdefault(seller_id, (lat, lng))
+    return pins
 
 
 # ======================================================================================

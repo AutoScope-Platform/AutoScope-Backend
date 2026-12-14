@@ -18,6 +18,7 @@ Section map (search for the banner comments):
 
 from __future__ import annotations
 
+import logging
 import re
 import secrets
 import uuid
@@ -83,6 +84,8 @@ from app.modules.identity.schemas import (
     TokenOut,
     UserOut,
 )
+
+log = logging.getLogger(__name__)
 
 OTP_RESEND_COOLDOWN_SECONDS = 30
 LOCKOUT_MINUTES = 15
@@ -764,6 +767,47 @@ def erase_account(
     db.commit()
 
 
+PHOTO_TYPES = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+PHOTO_MAX_BYTES = 5 * 1024 * 1024
+
+
+def set_picture(db: Session, user: User, kind: str, data: bytes) -> User:
+    """Set the profile photo (`kind="photo"`) or business logo (`kind="logo"`)."""
+    if kind == "logo" and not any(r in BUSINESS_ROLES for r in user.active_roles):
+        raise Forbidden("Only business accounts have a logo", code="not_a_business")
+    content_type = checked_type(
+        data, PHOTO_TYPES, message="Pictures must be JPEG, PNG or WebP", code="invalid_file_type"
+    )
+    if len(data) > PHOTO_MAX_BYTES:
+        raise BadRequest("Pictures must be under 5 MB", code="file_too_large")
+    column = f"{kind}_key"
+    old = getattr(user, column)
+    key = f"users/{user.id}/{kind}-{uuid.uuid4().hex}{PHOTO_TYPES[content_type]}"
+    registry.get_storage().put(key, data, content_type)
+    setattr(user, column, key)
+    db.commit()
+    _delete_file(old)
+    return user
+
+
+def remove_picture(db: Session, user: User, kind: str) -> User:
+    column = f"{kind}_key"
+    old = getattr(user, column)
+    setattr(user, column, None)
+    db.commit()
+    _delete_file(old)
+    return user
+
+
+def _delete_file(key: str | None) -> None:
+    if not key:
+        return
+    try:
+        registry.get_storage().delete(key)
+    except Exception:  # noqa: BLE001 - a missing old file must not fail the request
+        log.warning("Could not delete %s", key)
+
+
 def _anonymise(db: Session, user: User) -> None:
     """Remove everything that identifies the person; keep the row for financial records."""
     storage = registry.get_storage()
@@ -777,6 +821,10 @@ def _anonymise(db: Session, user: User) -> None:
     # Unlink Google/Apple so signing in with them again starts a fresh account.
     db.execute(delete(SocialAccount).where(SocialAccount.user_id == user.id))
     _revoke_all_tokens(db, user.id)
+    _delete_file(user.photo_key)
+    _delete_file(user.logo_key)
+    user.photo_key = None
+    user.logo_key = None
     user.full_name = "Erased user"
     user.business_name = None
     user.email = None

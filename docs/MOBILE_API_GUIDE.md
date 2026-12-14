@@ -67,6 +67,8 @@ SMS is not sent (the code is always `123456`), Google/Apple accept a mock token
 | --- | --- |
 | Sign up / OTP / sign in / Google & Apple | See MOBILE_AUTH.md |
 | Profile | `GET /me` (also returns roles and `kyc_status`), `PATCH /me` |
+| Profile photo | `PUT /me/photo` (multipart `file`: JPEG, PNG or WebP, up to 5 MB), `DELETE /me/photo`. `GET /me` returns `photo_url` |
+| Business logo (business accounts) | `PUT /me/logo`, `DELETE /me/logo`. Returned as `logo_url`; personal accounts get `not_a_business` (403) |
 | Change password | `POST /me/password` |
 | "Become a seller / mechanic / ..." | `POST /me/roles`, then KYC (below) |
 | Two-step sign-in | `PUT /me/two-factor` |
@@ -104,10 +106,16 @@ CAC number, consent), then `POST /me/kyc-documents` three times, then show progr
 | Listing details | `GET /listings/{listing_id}` (counts a view) |
 | Seller's reviews | `GET /users/{user_id}/reviews` |
 | "For you" | `GET /me/recommendations` |
-| Find a mechanic | `GET /mechanics` (`service`, `city`, `lat`/`lng`, `sort=rating|price|distance`) |
+| Find a mechanic | `GET /mechanics` (`service`, `city`, `lat`/`lng`, `sort=rating|price|distance`). Each result has `latitude`/`longitude` for a map pin (the nearest matching service when you pass `lat`/`lng`) and `logo_url` |
 | Ask, offer, book an inspection or test drive | `POST /listings/{listing_id}/inquiries` with `kind` and, for an offer, `offer_minor` |
 | My enquiries (buyer) | `GET /me/inquiries` |
 | Report a listing, review or account | `POST /reports` |
+
+**Vendor pictures.** Wherever a vendor appears, the API sends its picture: `seller.logo_url`
+on listings, `logo_url` on `GET /mechanics`, `sellers[].seller_logo_url` in the cart,
+`provider_logo_url` on tow jobs and `mechanic_logo_url` on bookings. It is the business logo,
+or the profile photo if there is no logo, or `null` (show initials). Like every file link,
+these expire after 15 minutes: use them straight away and don't store them.
 
 ## 6. Selling (dealers and parts providers)
 
@@ -172,8 +180,9 @@ dealer accepted) gives an order with a `transaction_id`. Pay it, then confirm re
 **Haulage provider:**
 - Go online and report position every 10 to 30 seconds while working:
   `PUT /me/haulage/presence` with `available`, `latitude`, `longitude`.
-- Offers: `GET /me/haulage/offers` (SOS first). `POST /haulage/offers/{offer_id}/accept`
-  (the first provider to accept gets it) or `/decline`.
+- Offers: `GET /me/haulage/offers` (SOS first). Each offer has `pickup` and `drop`
+  (`latitude`, `longitude`, `address`) to show on the map before accepting.
+  `POST /haulage/offers/{offer_id}/accept` (the first provider to accept gets it) or `/decline`.
 - Then `POST /haulage/jobs/{job_id}/start` → `/pickup` → `/complete`.
 
 ## 10. Insurance

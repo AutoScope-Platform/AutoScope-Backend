@@ -289,6 +289,29 @@ def test_mechanic_search_filters_and_sorts(client, garages):
     assert near.json()["items"][0]["distance_km"] == 0.0
     assert get().json()["items"][0]["distance_km"] is None
 
+    # Every mechanic has a map pin: where it offers the matching service.
+    first = get().json()["items"][0]
+    assert first["name"] == "Ace Brakes" and (first["latitude"], first["longitude"]) == (6.60, 3.35)
+    pinned = near.json()["items"][0]
+    assert (pinned["latitude"], pinned["longitude"]) == (6.45, 3.40)
+
+
+def test_mechanic_pin_is_the_nearest_matching_service(client, db, admin, garages):
+    # Ace Brakes also offers a service far away (Abuja): searching near Abuja pins it there.
+    _approve(
+        client,
+        admin,
+        _create(
+            client, garages["A"], type="mechanic_service", title="Brake check", price_minor=9_000_00,
+            latitude=9.07, longitude=7.40, attributes={"category": "brakes"},
+        ),
+    )  # fmt: skip
+    near_abuja = client.get(
+        f"{API}/mechanics", params={"lat": 9.07, "lng": 7.40, "radius_km": 2000, "sort": "distance"}
+    ).json()["items"][0]
+    assert near_abuja["name"] == "Ace Brakes"
+    assert (near_abuja["latitude"], near_abuja["longitude"]) == (9.07, 7.40)
+
 
 # --- Booking: mechanic proposes another time (FR-5.4) -----------------------------------------
 def next_wednesday(hour: int) -> datetime:

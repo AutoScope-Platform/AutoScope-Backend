@@ -87,6 +87,8 @@ def test_dispatch_offers_nearest_available_verified_providers(client, db, custom
     near_offer, mid_offer = _offers(client, near), _offers(client, mid)
     assert len(near_offer) == 1 and len(mid_offer) == 1
     assert near_offer[0]["distance_to_pickup_m"] < mid_offer[0]["distance_to_pickup_m"]
+    # The driver sees both pins on the map before accepting.
+    assert near_offer[0]["pickup"] == VI and near_offer[0]["drop"] == IKEJA
 
 
 def test_first_to_accept_wins_and_trip_lifecycle(client, db, customer):
