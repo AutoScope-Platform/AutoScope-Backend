@@ -15,8 +15,12 @@ from fastapi import APIRouter, Response
 
 from app.core.config import get_settings
 from app.core.errors import Forbidden, NotFound
+from app.core.uploads import EXTENSIONS
 from app.integrations import registry
 from app.integrations.storage import LocalStorage
+
+# Every stored key ends with the extension of the type detected at upload (see uploads.py).
+TYPES_BY_EXTENSION = {ext: kind for kind, ext in EXTENSIONS.items()}
 
 router = APIRouter(tags=["Files"], include_in_schema=False)
 
@@ -36,4 +40,6 @@ def download(key: str, expires: int, sig: str) -> Response:
         data = storage.get(key)
     except FileNotFoundError:
         raise NotFound("File not found") from None
-    return Response(content=data, media_type="application/octet-stream")
+    extension = "." + key.rsplit(".", 1)[-1].lower() if "." in key else ""
+    media_type = TYPES_BY_EXTENSION.get(extension, "application/octet-stream")
+    return Response(content=data, media_type=media_type)
