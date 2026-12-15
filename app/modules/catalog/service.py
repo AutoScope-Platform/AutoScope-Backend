@@ -36,6 +36,7 @@ from app.core.errors import (
 from app.core.events import Event, publish, publish_after_commit, subscribe
 from app.core.pagination import paginate_page
 from app.core.permissions import ADMIN_ROLES, Capability, Role, has_capability
+from app.core.thumbnails import make_thumbnail
 from app.core.uploads import checked_type
 from app.integrations import registry
 from app.integrations.base import IntegrationError, VinInfo
@@ -56,6 +57,7 @@ from app.modules.catalog.models import (
     ServiceRecord,
     Vehicle,
 )
+from app.modules.catalog.schemas import ImageOut
 from app.modules.identity.models import KycStatus, User, UserRole
 from app.modules.payments.models import Transaction, TransactionKind
 from app.modules.reviews import service as reviews
@@ -470,10 +472,17 @@ def add_image(
     if len(listing.images) >= MAX_IMAGES:
         raise UnprocessableEntity(f"A listing can have up to {MAX_IMAGES} photos", code="too_many")
     key = f"listings/{listing.id}/{uuid.uuid4().hex}{IMAGE_TYPES[content_type]}"
-    registry.get_storage().put(key, data, content_type)
+    storage = registry.get_storage()
+    storage.put(key, data, content_type)
+    thumb = make_thumbnail(data)
+    thumb_key = None
+    if thumb is not None:
+        thumb_key = key.rsplit(".", 1)[0] + "-thumb.jpg"
+        storage.put(thumb_key, thumb, "image/jpeg")
     image = ListingImage(
         listing_id=listing.id,
         storage_key=key,
+        thumb_key=thumb_key,
         sha256=hashlib.sha256(data).hexdigest(),
         position=len(listing.images),
     )
@@ -489,6 +498,8 @@ def delete_image(db: Session, seller: User, listing_id: uuid.UUID, image_id: uui
     if image is None:
         raise NotFound("Photo not found", code="image_not_found")
     registry.get_storage().delete(image.storage_key)
+    if image.thumb_key:
+        registry.get_storage().delete(image.thumb_key)
     listing.images.remove(image)
     _refresh_signals(db, listing)
     db.commit()
@@ -1274,3 +1285,47 @@ def _take_down_removed_users_listings(event: Event) -> None:
         db.commit()
     finally:
         db.close()
+
+
+def thumb_url(image: ListingImage) -> str:
+    """The card-size photo, or the full one when there is no thumbnail."""
+    if not image.thumb_key:
+        return image_url(image)
+    return registry.get_storage().url(image.thumb_key, PUBLIC_MEDIA_LINK_SECONDS, stable=True)
+
+
+def image_out(image: ListingImage) -> ImageOut:
+    return ImageOut(
+        id=image.id, url=image_url(image), thumb_url=thumb_url(image), position=image.position
+    )
+
+
+def backfill_thumbnails(db: Session, batch: int = 50) -> int:
+    """Make thumbnails for photos uploaded before thumbnails existed. Returns how many."""
+    storage = registry.get_storage()
+    made = 0
+    while True:
+        images = db.scalars(
+            select(ListingImage)
+            .where(ListingImage.thumb_key.is_(None))
+            .order_by(ListingImage.created_at)
+            .limit(batch)
+        ).all()
+        done_any = False
+        for image in images:
+            try:
+                thumb = make_thumbnail(storage.get(image.storage_key))
+            except FileNotFoundError:
+                thumb = None
+            # Mark unreadable photos with their own key so the loop does not retry them.
+            key = image.storage_key.rsplit(".", 1)[0] + "-thumb.jpg"
+            if thumb is not None:
+                storage.put(key, thumb, "image/jpeg")
+                image.thumb_key = key
+                made += 1
+            else:
+                image.thumb_key = image.storage_key
+            done_any = True
+        db.commit()
+        if not done_any:
+            return made

@@ -119,8 +119,14 @@ CAC number, consent), then `POST /me/kyc-documents` three times, then show progr
 **Vendor pictures.** Wherever a vendor appears, the API sends its picture: `seller.logo_url`
 on listings, `logo_url` on `GET /mechanics`, `sellers[].seller_logo_url` in the cart,
 `provider_logo_url` on tow jobs and `mechanic_logo_url` on bookings. It is the business logo,
-or the profile photo if there is no logo, or `null` (show initials). Like every file link,
-these expire after 15 minutes: use them straight away and don't store them.
+or the profile photo if there is no logo, or `null` (show initials).
+
+**Photo links and thumbnails.** Listing photos, profile photos and logos have links that stay
+the same for a day, and the phone may cache the file until the link expires, so each photo
+downloads once. Every listing image has `url` (the original) and `thumb_url` (a JPEG of at
+most 640 px): use `thumb_url` in lists and cards, and `url` on the listing's own page.
+Other file links (KYC, claim evidence, chat files) expire after 15 minutes: use them
+straight away and don't store them.
 
 ## 6. Selling (dealers and parts providers)
 
