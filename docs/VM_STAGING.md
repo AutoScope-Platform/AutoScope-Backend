@@ -146,9 +146,43 @@ done when backups were set up, and every table came back with the same row count
 
 ## Demo data
 
-Loaded once with `SEED=1 bash scripts/vm_deploy.sh`. Demo logins: see docs/MOBILE_API_GUIDE.md
-(password `AutoScope#2026`, code `123456`). To start over with an empty database:
-`docker compose down -v` on the VM (**deletes all data**), then deploy again with `SEED=1`.
+Loaded with `SEED=1 bash scripts/vm_deploy.sh` (it runs `python -m app.seed` in the api
+container; about a minute). Demo logins: see docs/MOBILE_API_GUIDE.md (password `AutoScope#2026`,
+code `123456`). Every demo address is on `demo.ng` or `autoscope.ng`, so sign-in codes stay
+fixed even when real e-mail is switched on.
+
+**What it builds** (Lagos, plus a few in Abuja and Port Harcourt):
+
+- 23 dealers, parts sellers, mechanics, tow companies and insurers, with logos, bank
+  accounts, delivery fees, working hours and tow trucks online; one parts seller still waits
+  for KYC review.
+- About 95 listings. Most vehicles and services have real, freely licensed photos (credited in `app/seed_assets/CREDITS.md`);
+  most parts and about 30 listings in all show the app's placeholder, because no matching
+  free photo was found:
+  ~29 vehicles (some reserved or sold, two pending review, one with a deliberate "WhatsApp me"
+  fraud warning), 41 parts with fitments and stock, 16 mechanic services, 8 insurance products.
+- 8 customers with garages and service history, and a few weeks of history in every state:
+  vehicle sales and offers, parts orders (pending to delivered, one cancelled), bookings
+  (requested, quoted, confirmed, in progress, completed, declined), tows (searching, en route,
+  in transit, completed, one SOS), insurance applications, active and expired policies, claims
+  in every state, part requests with quotes, chats, reviews, a dispute, payouts and
+  notifications. `kunle@demo.ng` is the richest customer account.
+
+Running it again adds nothing (each step leaves a marker). It never deletes anything and
+refuses to run when `ENV=production`. It sends no SMS, e-mail or push and charges nobody,
+whatever drivers are configured. Run it on a quiet server: it moves the timestamps of rows
+written during the run back in time, so the history reads "delivered 12 days ago".
+
+**Start over with only the demo data** (**deletes every account and record on staging**):
+
+```bash
+# On the VM (ssh in): remove the database, Redis and uploaded files
+cd /opt/autoscope/code/deploy/vm && docker compose down -v
+# Then from your computer, in the repo root, as for any deploy:
+SEED=1 bash scripts/vm_deploy.sh
+```
+
+`/opt/autoscope/.env` (secrets and driver settings) is not touched by `down -v`.
 
 ## If something is wrong
 
