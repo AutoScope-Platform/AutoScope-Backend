@@ -22,15 +22,20 @@ kept, and everything is back as soon as it's on.
 **Demo accounts** (staging and local, after `make seed`). Every password is `AutoScope#2026`,
 and every SMS/OTP code is `123456`.
 
-| Email | Role |
-| --- | --- |
-| `kunle@demo.ng`, `chioma@demo.ng` | Vehicle owner (customer) |
-| `lekki.autos@demo.ng` | Dealer |
-| `ngozi.parts@demo.ng` | Parts provider |
-| `ola.motors@demo.ng` | Mechanic |
-| `fastlane@demo.ng` | Haulage provider |
-| `cover@demo.ng` | Insurer |
-| `adaora@autoscope.ng` | Super admin (admin dashboard only) |
+| Email | Role | Good for |
+| --- | --- | --- |
+| `kunle@demo.ng` | Vehicle owner (customer) | The richest account: garage, cart, an accepted car offer, orders, bookings, tows, policies, claims, chats, unread notifications |
+| `chioma@demo.ng`, `emeka@`, `aisha@`, `tobi@`, `ifeoma@`, `segun@`, `halima@demo.ng` | Vehicle owner (customer) | More buyers with their own history (Aisha is in Abuja, Ifeoma in Port Harcourt) |
+| `lekki.autos@demo.ng` (also `ikeja.hub@`, `eko.prestige@`, `berger.cars@`, `zone4.autos@`, `rivers.autos@`) | Dealer | Vehicle listings, offers and enquiries to answer, a sale to complete |
+| `ngozi.parts@demo.ng` (also `ladipo.spares@`, `apapa.tyres@`, `ikeja.genuine@`, `garki.spares@`) | Parts provider | Parts with stock, orders to ship, part requests to quote |
+| `alaba.spares@demo.ng` | Parts provider | KYC still waiting for review |
+| `ola.motors@demo.ng` (also `autofix.surulere@`, `coolair@`, `ikeja.panel@`, `ajah.autocare@`, `wuse.clinic@`) | Mechanic | Services, working hours, bookings in every state |
+| `fastlane@demo.ng` (also `eko.recovery@`, `apapa.haulage@`) | Haulage / towing | Online for dispatch, trips in progress and completed, payouts |
+| `cover@demo.ng` (also `shield.assurance@`, `harmony.insure@`) | Insurer | Applications to quote, policies, claims to decide |
+| `adaora@autoscope.ng` | Super admin (admin dashboard only) | Listing and KYC review queues, a dispute |
+| `support@autoscope.ng` | Support (admin dashboard only) | |
+
+The `@` entries in brackets are all on `demo.ng`, e.g. `ikeja.hub@demo.ng`.
 
 Staging uses mocks or test modes for anything not yet live: no real money moves,
 SMS is not sent (the code is always `123456`), Google/Apple accept a mock token
