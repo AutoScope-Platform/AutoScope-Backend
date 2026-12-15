@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from fastapi import APIRouter, Depends, File, Form, Request, Response, UploadFile, status
 from sqlalchemy.orm import Session
 
@@ -14,6 +16,7 @@ from app.modules.identity.deps import CurrentUser, user_rate_limit
 from app.modules.identity.models import KycDocType
 from app.modules.identity.schemas import (
     AddRoleIn,
+    BusinessPhoneOut,
     ChangePasswordIn,
     EraseIn,
     ForgotPasswordIn,
@@ -212,6 +215,23 @@ def reset_password(
         client=client_name(request),
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+# --- Calling a business --------------------------------------------------------------
+@router.get(
+    "/users/{user_id}/phone",
+    response_model=BusinessPhoneOut,
+    summary="A business's phone number, to call it (signed in)",
+    description="For the app's Call buttons, which open the phone's dialler. Only business "
+    "accounts share a number, and only with signed-in users; 404 `no_phone` when the business "
+    "has not added one. Limited to 30 lookups a minute per user so numbers cannot be harvested.",
+    responses=error_responses(401, 404, 429),
+    dependencies=[Depends(user_rate_limit("business-phone", 30, 60))],
+)
+def business_phone(
+    user_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)
+) -> BusinessPhoneOut:
+    return BusinessPhoneOut(phone=service.business_phone(db, user_id))
 
 
 # --- Current user --------------------------------------------------------------------

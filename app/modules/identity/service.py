@@ -1398,3 +1398,24 @@ def remove_user(
     _anonymise(db, user)
     db.commit()
     publish("user.removed", user_id=str(user.id))
+
+
+def business_phone(db: Session, user_id: uuid.UUID) -> str:
+    """The phone number of a business, for a signed-in user who wants to call it.
+
+    Only business accounts (dealers, parts sellers, mechanics, tow companies, insurers) that
+    are active and verified share a number; a customer's personal number is never returned,
+    and asking for one looks the same as asking for an account that does not exist.
+    """
+    target = db.get(User, user_id)
+    if (
+        target is None
+        or target.erased_at is not None
+        or target.status != AccountStatus.ACTIVE
+        or target.verified_at is None
+        or not target.has_role(*BUSINESS_ROLES)
+    ):
+        raise NotFound("Business not found")
+    if not target.phone:
+        raise NotFound("This business has not added a phone number", code="no_phone")
+    return target.phone
