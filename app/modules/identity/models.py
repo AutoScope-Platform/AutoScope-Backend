@@ -103,7 +103,8 @@ def _file_url(key: str | None) -> str | None:
         return None
     from app.integrations import registry  # noqa: PLC0415 - avoids an import cycle
 
-    return registry.get_storage().url(key)
+    # Profile photos and business logos: stable for a day so phones can cache them.
+    return registry.get_storage().url(key, 24 * 3600, stable=True)
 
 
 class UserRole(UUIDPrimaryKey, Timestamps, Base):

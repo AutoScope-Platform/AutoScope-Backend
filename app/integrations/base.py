@@ -153,8 +153,13 @@ class StorageProvider(Protocol):
 
     def get(self, key: str) -> bytes: ...
 
-    def url(self, key: str, expires_seconds: int = 900) -> str:
-        """A time-limited URL clients can use to display or download the object."""
+    def url(self, key: str, expires_seconds: int = 900, *, stable: bool = False) -> str:
+        """A time-limited URL clients can use to display or download the object.
+
+        With `stable`, every call within the same window of `expires_seconds` returns the same
+        URL, valid for at least `expires_seconds`, so phones and browsers can cache the file.
+        Use it only for files anyone signed in may see anyway (listing photos, logos).
+        """
 
     def delete(self, key: str) -> None: ...
 
