@@ -29,7 +29,7 @@ and every SMS/OTP code is `123456`.
 | `lekki.autos@demo.ng` (also `ikeja.hub@`, `eko.prestige@`, `berger.cars@`, `zone4.autos@`, `rivers.autos@`) | Dealer | Vehicle listings, offers and enquiries to answer, a sale to complete |
 | `ngozi.parts@demo.ng` (also `ladipo.spares@`, `apapa.tyres@`, `ikeja.genuine@`, `garki.spares@`) | Parts provider | Parts with stock, orders to ship, part requests to quote |
 | `alaba.spares@demo.ng` | Parts provider | KYC still waiting for review |
-| `ola.motors@demo.ng` (also `autofix.surulere@`, `coolair@`, `ikeja.panel@`, `ajah.autocare@`, `wuse.clinic@`) | Mechanic | Services, working hours, bookings in every state |
+| `ola.motors@demo.ng` (also `autofix.surulere@`, `coolair@`, `ikeja.panel@`, `ajah.autocare@`, `wuse.clinic@`; vulcanizers `lekki.vulcanizer@`, `garki.tyres@`) | Mechanic | Services, working hours, bookings in every state |
 | `fastlane@demo.ng` (also `eko.recovery@`, `apapa.haulage@`) | Haulage / towing | Online for dispatch, trips in progress and completed, payouts |
 | `cover@demo.ng` (also `shield.assurance@`, `harmony.insure@`) | Insurer | Applications to quote, policies, claims to decide |
 | `adaora@autoscope.ng` | Super admin (admin dashboard only) | Listing and KYC review queues, a dispute |
