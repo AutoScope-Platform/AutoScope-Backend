@@ -175,8 +175,17 @@ REQUIRED_ATTRIBUTES = {
 
 # Phone numbers, e-mail addresses and "contact me" phrases in a description are a classic
 # way to take a deal off the platform (and out of escrow), so they raise a fraud signal.
+# Phone numbers are matched by their shape, not as "any long run of digits": year ranges
+# ("RX 350 2016-2019"), prices ("12 500 000") and part numbers are not phone numbers.
+_SEP = r"[\s().-]{0,2}"  # separators between digits: 0803 123 4567, (0803) 123-4567
+_PHONE = (
+    # Nigerian mobile: 0 or +234 / 234, then 70x/80x/81x/90x/91x..., then 8 more digits.
+    rf"(?:\+{_SEP}234|(?<![\d+])234|(?<![\d+])0){_SEP}[789]{_SEP}[01](?:{_SEP}\d){{8}}(?!\d)"
+    # Any other number written in international form: + then 10 to 14 digits.
+    rf"|\+{_SEP}\d(?:{_SEP}\d){{9,13}}(?!\d)"
+)
 _CONTACT_PATTERN = re.compile(
-    r"(\+?\d[\d\s\-]{8,}\d)|([\w.+-]+@[\w-]+\.[\w.]+)|whats\s?app|call me|text me",
+    rf"{_PHONE}|[\w.+-]+@[\w-]+\.[\w.]+|whats\s?app|call me|text me",
     re.IGNORECASE,
 )
 
