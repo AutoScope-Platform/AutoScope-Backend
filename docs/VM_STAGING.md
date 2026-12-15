@@ -153,14 +153,14 @@ fixed even when real e-mail is switched on.
 
 **What it builds** (Lagos, plus a few in Abuja and Port Harcourt):
 
-- 23 dealers, parts sellers, mechanics, tow companies and insurers, with logos, bank
+- 25 dealers, parts sellers, mechanics (two of them vulcanizers), tow companies and insurers, with logos, bank
   accounts, delivery fees, working hours and tow trucks online; one parts seller still waits
   for KYC review.
-- About 95 listings. Most vehicles and services have real, freely licensed photos (credited in `app/seed_assets/CREDITS.md`);
+- About 99 listings. Most vehicles and services have real, freely licensed photos (credited in `app/seed_assets/CREDITS.md`);
   most parts and about 30 listings in all show the app's placeholder, because no matching
   free photo was found:
   ~29 vehicles (some reserved or sold, two pending review, one with a deliberate "WhatsApp me"
-  fraud warning), 41 parts with fitments and stock, 16 mechanic services, 8 insurance products.
+  fraud warning), 41 parts with fitments and stock, 20 mechanic services (4 of them tyre repair, category `vulcanizer`), 8 insurance products.
 - 8 customers with garages and service history, and a few weeks of history in every state:
   vehicle sales and offers, parts orders (pending to delivered, one cancelled), bookings
   (requested, quoted, confirmed, in progress, completed, declined), tows (searching, en route,

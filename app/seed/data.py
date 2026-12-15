@@ -123,6 +123,9 @@ BUSINESSES = [
     ("ikeja_panel", "Sunday Afolabi", "Ikeja Panel & Paint", "ikeja.panel@demo.ng", "+2348050000004", Role.MECHANIC, "ikeja_gra", "#A93226"),
     ("ajah_autocare", "Yemi Coker", "Ajah AutoCare", "ajah.autocare@demo.ng", "+2348050000005", Role.MECHANIC, "ajah", "#5B2C6F"),
     ("wuse_clinic", "Abubakar Sani", "Wuse Auto Clinic", "wuse.clinic@demo.ng", "+2348050000006", Role.MECHANIC, "abj_wuse2", "#117864"),
+    # Vulcanizers (tyre repair): mechanics whose services use the "vulcanizer" category.
+    ("lekki_vulcanizer", "Emeka Nwosu", "Lekki Vulcanizer & Tyre Care", "lekki.vulcanizer@demo.ng", "+2348050000007", Role.MECHANIC, "lekki_fola_osibo", "#0E6655"),
+    ("garki_tyre_clinic", "Haruna Bello", "Garki Tyre Clinic", "garki.tyres@demo.ng", "+2348050000008", Role.MECHANIC, "abj_garki", "#873600"),
     # Towing and haulage
     ("fastlane", "Musa Ibrahim", "FastLane Towing", "fastlane@demo.ng", "+2348060000001", Role.HAULAGE_PROVIDER, "lekki_toll", "#F1C40F"),
     ("eko_recovery", "Gbenga Ojo", "Eko Recovery Services", "eko.recovery@demo.ng", "+2348060000002", Role.HAULAGE_PROVIDER, "maryland", "#CB4335"),
@@ -669,6 +672,14 @@ SERVICES: dict[str, tuple] = {
                     "Head gasket, timing, oil leaks and full overhauls. Labour from this price; we quote parts after diagnosis."),
     "wuse_full_service": ("wuse_clinic", "Full service", 70_000, "servicing", 150, "fixed", "svc-servicing-3",
                           "Oil, filters, plugs check, brake check and a 40-point inspection report."),
+    "lekki_puncture": ("lekki_vulcanizer", "Puncture repair (tubeless plug or patch)", 3_000, "vulcanizer", 30, "fixed", None,
+                       "Plug or inside patch for a nail or screw puncture, then a leak test and pressure check. Mobile service within Lekki for N2,000 extra."),
+    "lekki_tyre_change": ("lekki_vulcanizer", "Tyre fitting and wheel balancing (per tyre)", 5_000, "vulcanizer", 30, "fixed", None,
+                          "Fit tyres you bought here or elsewhere, new valve and computer balancing."),
+    "garki_puncture": ("garki_tyre_clinic", "Puncture repair and tyre pressure check", 3_500, "vulcanizer", 30, "fixed", None,
+                       "Tubeless plugs and patches, nitrogen or air top-up, and a check of all four tyres."),
+    "garki_rim": ("garki_tyre_clinic", "Bent rim straightening", 15_000, "vulcanizer", 90, "from", None,
+                  "Hydraulic straightening for steel and alloy rims after pothole damage. Price per rim; cracked rims quoted separately."),
     "wuse_diagnostics": ("wuse_clinic", "Diagnostics and fault report", 20_000, "diagnostics", 60, "fixed", "svc-electrical-2",
                          "Scan and test drive with one of our senior technicians in Wuse 2."),
 }  # fmt: skip
