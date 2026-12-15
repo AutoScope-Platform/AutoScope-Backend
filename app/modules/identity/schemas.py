@@ -230,6 +230,10 @@ class MeOut(UserOut):
     )
 
 
+class BusinessPhoneOut(BaseModel):
+    phone: str = Field(description="The business's number in E.164, for the phone's dialler.")
+
+
 class TokenOut(BaseModel):
     access_token: str
     refresh_token: str

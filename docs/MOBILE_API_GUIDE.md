@@ -110,6 +110,7 @@ CAC number, consent), then `POST /me/kyc-documents` three times, then show progr
 | --- | --- |
 | Listing details | `GET /listings/{listing_id}` (counts a view) |
 | Seller's reviews | `GET /users/{user_id}/reviews` |
+| Call a business (signed in; opens the phone's dialler) | `GET /users/{user_id}/phone` → `{ "phone": "+234…" }`. 404 `no_phone` when it has not added one; customers' numbers are never shared. 30 lookups a minute per user. |
 | "For you" | `GET /me/recommendations` |
 | Find a mechanic | `GET /mechanics` (`service`, `city`, `lat`/`lng`, `sort=rating|price|distance`). Each result has `latitude`/`longitude` for a map pin (the nearest matching service when you pass `lat`/`lng`) and `logo_url` |
 | Ask, offer, book an inspection or test drive | `POST /listings/{listing_id}/inquiries` with `kind` and, for an offer, `offer_minor` |
