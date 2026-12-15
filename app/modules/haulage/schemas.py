@@ -20,6 +20,19 @@ class PlaceIn(BaseModel):
 VehicleClass = Literal["motorcycle", "car", "suv", "van", "truck"]
 
 
+class NearbyTruckOut(BaseModel):
+    provider_id: uuid.UUID
+    name: str
+    logo_url: str | None = None
+    distance_km: float = Field(description="Straight-line distance, rounded to 0.1 km.")
+    latitude: float = Field(description="Approximate: rounded to about 1 km, never exact.")
+    longitude: float = Field(description="Approximate: rounded to about 1 km, never exact.")
+
+
+class NearbyTrucksOut(BaseModel):
+    items: list[NearbyTruckOut]
+
+
 class EstimateOut(BaseModel):
     distance_km: float
     fare_minor: int

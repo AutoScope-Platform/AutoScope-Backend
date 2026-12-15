@@ -172,6 +172,12 @@ dealer accepted) gives an order with a `transaction_id`. Pay it, then confirm re
 
 ## 9. Towing and SOS
 
+**Tow trucks near me (map, no sign-in needed):** `GET /haulage/nearby?lat=&lng=&radius_km=`
+(default 25 km, at most 100) lists up to 30 trucks that could take a job now, nearest first:
+`provider_id`, `name`, `logo_url`, `distance_km`, `latitude`, `longitude`. Positions are
+rounded to about 1 km, so show them as "around here", not as a live truck. The list does
+not reserve a truck: booking a tow dispatches the nearest free one.
+
 **Customer:**
 1. `GET /haulage/estimate?pickup_lat=&pickup_lng=&drop_lat=&drop_lng=&vehicle_class=` shows the fare
    (`vehicle_class`: motorcycle, car, suv, van or truck).

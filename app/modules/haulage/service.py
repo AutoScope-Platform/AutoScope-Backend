@@ -289,6 +289,56 @@ def dispatch(db: Session, job: HaulageJob) -> int:
     return len(rows)
 
 
+# Public "tow trucks near me": positions are rounded so the map cannot track a driver.
+NEARBY_ROUNDING = 2  # decimal places of a degree: about 1.1 km
+
+
+def nearby_trucks(
+    db: Session, lat: float, lng: float, radius_km: float, limit: int = 30
+) -> list[dict]:
+    """Tow trucks that could take a job now: online, fresh position, KYC approved, active
+    account and not on a job. The same rules as dispatch, without the job."""
+    point = WKTElement(f"POINT({lng} {lat})", srid=4326)
+    distance = func.ST_Distance(ProviderLocation.location, point)
+    busy = (
+        select(HaulageJob.provider_id)
+        .join(Transaction, Transaction.id == HaulageJob.transaction_id)
+        .where(Transaction.status.in_(ACTIVE_STATUSES), HaulageJob.provider_id.is_not(None))
+    )
+    now = utcnow()
+    rows = db.execute(
+        select(ProviderLocation, User, distance)
+        .join(User, User.id == ProviderLocation.user_id)
+        .join(UserRole, (UserRole.user_id == User.id) & (UserRole.role == Role.HAULAGE_PROVIDER))
+        .where(
+            UserRole.active.is_(True),
+            User.kyc_status == KycStatus.APPROVED,
+            User.status == AccountStatus.ACTIVE,
+            User.erased_at.is_(None),
+            ProviderLocation.available.is_(True),
+            ProviderLocation.updated_at >= now - LOCATION_FRESH_FOR,
+            or_(
+                ProviderLocation.lease_expires_at.is_(None), ProviderLocation.lease_expires_at > now
+            ),
+            func.ST_DWithin(ProviderLocation.location, point, radius_km * 1000),
+            ProviderLocation.user_id.not_in(busy),
+        )
+        .order_by(distance)
+        .limit(limit)
+    ).all()
+    return [
+        {
+            "provider_id": user.id,
+            "name": user.display_name,
+            "logo_url": user.vendor_image_url,
+            "distance_km": round(metres / 1000, 1),
+            "latitude": round(loc.latitude, NEARBY_ROUNDING),
+            "longitude": round(loc.longitude, NEARBY_ROUNDING),
+        }
+        for loc, user, metres in rows
+    ]
+
+
 def redispatch_searching(db: Session) -> int:
     """Scheduled job (`app/worker.py`, every minute): expire stale offers and search again,
     over a wider area, for jobs still without a provider. Returns the number of new offers."""
