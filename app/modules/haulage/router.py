@@ -18,6 +18,7 @@ from app.core.db import get_db
 from app.core.errors import Unauthorized, error_responses
 from app.core.idempotency import run_idempotent
 from app.core.permissions import Capability
+from app.core.ratelimit import rate_limit
 from app.core.realtime import pump
 from app.core.security import decode_token
 from app.modules.haulage import service
@@ -29,6 +30,8 @@ from app.modules.haulage.schemas import (
     JobLocationIn,
     JobOut,
     JobPage,
+    NearbyTruckOut,
+    NearbyTrucksOut,
     OfferOut,
     PlaceIn,
     PresenceIn,
@@ -84,6 +87,25 @@ def _out(db: Session, job: HaulageJob, user: User, tx=None) -> JobOut:
 
 
 # --- Customer ----------------------------------------------------------------------------
+@router.get(
+    "/haulage/nearby",
+    response_model=NearbyTrucksOut,
+    summary="Tow trucks near a place",
+    description="Public: tow trucks that could take a job now (online in the last 30 minutes, "
+    "KYC approved, not on a job), nearest first, at most 30. Positions are rounded to about "
+    "1 km so drivers cannot be tracked. Booking a tow still dispatches the real nearest truck.",
+    dependencies=[Depends(rate_limit("haulage-nearby", 60, 60))],
+)
+def nearby(
+    lat: float = Query(ge=-90, le=90),
+    lng: float = Query(ge=-180, le=180),
+    radius_km: float = Query(25, gt=0, le=100),
+    db: Session = Depends(get_db),
+) -> NearbyTrucksOut:
+    items = service.nearby_trucks(db, lat, lng, radius_km)
+    return NearbyTrucksOut(items=[NearbyTruckOut(**item) for item in items])
+
+
 @router.get(
     "/haulage/estimate",
     response_model=EstimateOut,
