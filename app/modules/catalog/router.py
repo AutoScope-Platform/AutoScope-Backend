@@ -82,7 +82,7 @@ def _listings_out(db: Session, rows: list[Listing], viewer: User | None) -> list
                 sku=r.sku, low_stock_threshold=r.low_stock_threshold,
                 fits=[FitmentOut(make=f.make, model=f.model, year_from=f.year_from, year_to=f.year_to) for f in r.fitments],
                 vin=r.vin, attributes=r.attributes, created_at=r.created_at,
-                images=[ImageOut(id=i.id, url=service.image_url(i), position=i.position) for i in r.images],
+                images=[service.image_out(i) for i in r.images],
                 seller=SellerOut(
                     id=seller.id, name=seller.display_name, city=seller.city,
                     verified=seller.kyc_status == KycStatus.APPROVED,
@@ -374,7 +374,7 @@ async def upload_image(
     db: Session = Depends(get_db),
 ) -> ImageOut:
     image = service.add_image(db, user, listing_id, file.content_type or "", await file.read())
-    return ImageOut(id=image.id, url=service.image_url(image), position=image.position)
+    return service.image_out(image)
 
 
 @router.delete(

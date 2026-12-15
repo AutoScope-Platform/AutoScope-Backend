@@ -157,6 +157,10 @@ class SellerOut(BaseModel):
 class ImageOut(BaseModel):
     id: uuid.UUID
     url: str = Field(description="Time-limited link to the photo.")
+    thumb_url: str = Field(
+        description="Card-size version (JPEG, at most 640 px). Use it in lists and cards; "
+        "it is the full photo when no thumbnail exists."
+    )
     position: int
 
 
