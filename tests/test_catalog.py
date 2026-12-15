@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from app.core.permissions import Role
+from app.modules.catalog import service as catalog_service
 from app.modules.identity.models import KycStatus
 from tests.factories import auth_headers, make_user
 
@@ -328,3 +329,50 @@ def test_support_can_review_and_suspend(client, db, dealer):
     assert suspended.json()["status"] == "suspended"
     assert client.get(f"{API}/listings/{listing['id']}").status_code == 404
     assert client.get(f"{API}/admin/listings", headers=auth_headers(dealer)).status_code == 403
+
+
+# --- Contact details: phone numbers by shape, not any long run of digits ------------------
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Call 08012345678",
+        "0803 123 4567",
+        "0803-123-4567",
+        "(0803) 123 4567",
+        "0 8 0 3 1 2 3 4 5 6 7",
+        "+234 803 123 4567",
+        "+2348031234567",
+        "2348031234567",
+        "07012345678 or 09012345678",
+        "+44 20 7946 0958",
+        "+1 (415) 555-2671",
+        "mail me at ada@example.com",
+        "WhatsApp only",
+        "text me",
+    ],
+)
+def test_contact_details_are_spotted(text):
+    assert catalog_service._CONTACT_PATTERN.search(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lexus RX 350 2016-2019",
+        "RX 350 2016 - 2019 fit",
+        "Toyota Camry (2018-2024)",
+        "Price 12 500 000 naira",
+        "Mileage 64 000 km, 2018 model",
+        "Part no. 04465-33450",
+        "VIN 4T1BF1FK5CU123456",
+        "Fits 2012 2013 2014 2015 Corolla",
+        "Tyres 205/55 R16, 2016-2019 (2020)",
+    ],
+)
+def test_year_ranges_prices_and_part_numbers_are_not_contact_details(text):
+    assert catalog_service._CONTACT_PATTERN.search(text) is None
+
+
+def test_year_range_in_a_title_raises_no_signal(client, dealer):
+    listing = _listing(client, dealer, title="Brake pads - Lexus RX 350 2016-2019")
+    assert listing["fraud_signals"] == []
