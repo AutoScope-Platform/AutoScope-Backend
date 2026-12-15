@@ -529,9 +529,14 @@ def video_url(listing: Listing) -> str | None:
     return registry.get_storage().url(listing.video_key) if listing.video_key else None
 
 
+# Listing photos and logos get links that stay the same for a day, so phones can cache them.
+PUBLIC_MEDIA_LINK_SECONDS = 24 * 3600
+
+
 def image_url(image: ListingImage) -> str:
-    """A time-limited link the app can show (private storage, so never a permanent URL)."""
-    return registry.get_storage().url(image.storage_key)
+    """A time-limited link the app can show (private storage, so never a permanent URL).
+    It stays the same for a day so the phone downloads each photo once, not on every visit."""
+    return registry.get_storage().url(image.storage_key, PUBLIC_MEDIA_LINK_SECONDS, stable=True)
 
 
 def my_listings(

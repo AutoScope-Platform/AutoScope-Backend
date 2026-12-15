@@ -21,6 +21,13 @@ from app.core.config import Settings
 from app.integrations.base import IntegrationError
 
 
+def stable_expiry(expires_seconds: int, now: float | None = None) -> int:
+    """The end of the window after the current one: identical for every call in a window,
+    and always at least `expires_seconds` away."""
+    now = time.time() if now is None else now
+    return (int(now) // expires_seconds + 2) * expires_seconds
+
+
 def _safe_path(root: Path, key: str) -> Path:
     """Resolve `key` under `root`, refusing anything that escapes it (path traversal)."""
     path = (root / key).resolve()
@@ -45,8 +52,8 @@ class LocalStorage:
     def get(self, key: str) -> bytes:
         return _safe_path(self.root, key).read_bytes()
 
-    def url(self, key: str, expires_seconds: int = 900) -> str:
-        expires = int(time.time()) + expires_seconds
+    def url(self, key: str, expires_seconds: int = 900, *, stable: bool = False) -> str:
+        expires = stable_expiry(expires_seconds) if stable else int(time.time()) + expires_seconds
         sig = hmac.new(self._secret, f"{key}:{expires}".encode(), hashlib.sha256).digest()
         token = base64.urlsafe_b64encode(sig).decode().rstrip("=")
         return f"/api/v1/files/{key}?expires={expires}&sig={token}"
@@ -90,7 +97,9 @@ class S3Storage:
         except self._client.exceptions.NoSuchKey:
             raise FileNotFoundError(key) from None
 
-    def url(self, key: str, expires_seconds: int = 900) -> str:
+    def url(self, key: str, expires_seconds: int = 900, *, stable: bool = False) -> str:
+        # SigV4 signs the current time into every link, so S3 links cannot be made stable;
+        # `stable` is accepted and ignored.
         return self._client.generate_presigned_url(
             "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=expires_seconds
         )
@@ -149,21 +158,28 @@ class AzureBlobStorage:
         except ResourceNotFoundError:
             raise FileNotFoundError(key) from None
 
-    def url(self, key: str, expires_seconds: int = 900) -> str:
+    def url(self, key: str, expires_seconds: int = 900, *, stable: bool = False) -> str:
         from datetime import UTC, datetime, timedelta  # noqa: PLC0415
         from urllib.parse import quote  # noqa: PLC0415
 
         from azure.storage.blob import BlobSasPermissions, generate_blob_sas  # noqa: PLC0415
 
         now = datetime.now(UTC)
+        if stable:
+            # Same start and expiry for the whole window, so the same signature too.
+            expiry = datetime.fromtimestamp(stable_expiry(expires_seconds), UTC)
+            start = expiry - timedelta(seconds=2 * expires_seconds) - timedelta(minutes=5)
+        else:
+            start = now - timedelta(minutes=5)  # allow for clock differences
+            expiry = now + timedelta(seconds=expires_seconds)
         sas = generate_blob_sas(
             account_name=self._account_name,
             container_name=self._container_name,
             blob_name=key,
             account_key=self._account_key,
             permission=BlobSasPermissions(read=True),
-            start=now - timedelta(minutes=5),  # allow for clock differences
-            expiry=now + timedelta(seconds=expires_seconds),
+            start=start,
+            expiry=expiry,
         )
         return f"{self._container.url}/{quote(key)}?{sas}"
 

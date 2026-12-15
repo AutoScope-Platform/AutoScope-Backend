@@ -163,3 +163,11 @@ def test_pool_size_is_configurable():
     s = Settings(db_pool_size=3, db_max_overflow=2)
     assert (s.db_pool_size, s.db_max_overflow) == (3, 2)
     assert (Settings().db_pool_size, Settings().db_max_overflow) == (10, 20)
+
+
+def test_stable_blob_links_repeat_within_a_window():
+    """Listing photos and logos: the same SAS link all day, so phones can cache the photo."""
+    storage = AzureBlobStorage(_settings())
+    first = storage.url("listings/abc/1.jpg", expires_seconds=86400, stable=True)
+    assert storage.url("listings/abc/1.jpg", expires_seconds=86400, stable=True) == first
+    assert storage.url("listings/abc/1.jpg", expires_seconds=86400) != first

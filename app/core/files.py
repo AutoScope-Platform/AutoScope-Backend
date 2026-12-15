@@ -22,6 +22,11 @@ from app.integrations.storage import LocalStorage
 # Every stored key ends with the extension of the type detected at upload (see uploads.py).
 TYPES_BY_EXTENSION = {ext: kind for kind, ext in EXTENSIONS.items()}
 
+# Listing photos, profile photos and logos may be kept by the device until their link
+# expires. Keys are never reused (each upload gets a new one), so a cached copy is never
+# stale. KYC documents, claim evidence and chat files stay uncached (no-store).
+CACHEABLE_PREFIXES = ("listings/", "users/")
+
 router = APIRouter(tags=["Files"], include_in_schema=False)
 
 
@@ -42,4 +47,8 @@ def download(key: str, expires: int, sig: str) -> Response:
         raise NotFound("File not found") from None
     extension = "." + key.rsplit(".", 1)[-1].lower() if "." in key else ""
     media_type = TYPES_BY_EXTENSION.get(extension, "application/octet-stream")
-    return Response(content=data, media_type=media_type)
+    headers = {}
+    if key.startswith(CACHEABLE_PREFIXES):
+        max_age = max(0, int(expires - time.time()))
+        headers["Cache-Control"] = f"private, max-age={max_age}, immutable"
+    return Response(content=data, media_type=media_type, headers=headers)
