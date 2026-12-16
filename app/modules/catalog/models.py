@@ -179,6 +179,9 @@ class ListingImage(UUIDPrimaryKey, Timestamps, Base):
         ForeignKey("listings.id", ondelete="CASCADE"), index=True
     )
     storage_key: Mapped[str] = mapped_column(String(300))
+    # Card-size JPEG of the photo (see app/core/thumbnails.py); None for photos the
+    # thumbnailer could not read, and for old photos until the backfill runs.
+    thumb_key: Mapped[str | None] = mapped_column(String(300))
     # Fingerprint of the file; the same photo on two sellers' listings is a fraud signal.
     sha256: Mapped[str] = mapped_column(String(64), index=True)
     position: Mapped[int] = mapped_column(Integer, default=0)
