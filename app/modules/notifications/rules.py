@@ -313,6 +313,35 @@ def _booking(title: str, body: str, to: str, channels=("push",)):
 
 
 # --- Haulage ---------------------------------------------------------------------------
+def _naira(minor: int) -> str:
+    return f"₦{minor // 100:,}"
+
+
+def move_requested(db, p):
+    """A planned move near them: tow and haulage companies can quote."""
+    return [
+        Notice(
+            _uid(provider_id),
+            "New haulage request",
+            f"{p['ref']}: {p['description'][:60]}. Send a quote.",
+            {"move_id": p["move_id"]},
+        )
+        for provider_id in p["provider_ids"]
+    ]
+
+
+def move_quoted(db, p):
+    verb = "updated their quote" if p.get("revised") else "sent a quote"
+    return [
+        Notice(
+            _uid(p["customer_id"]),
+            "Updated quote" if p.get("revised") else "New quote for your move",
+            f"{p['provider_name']} {verb}: {_naira(p['price_minor'])} for {p['ref']}.",
+            {"move_id": p["move_id"]},
+        )
+    ]
+
+
 def job_offered(db, p):
     sos = p.get("sos")
     return [
@@ -425,6 +454,14 @@ def user_status_changed(db, p):
 # event name -> rule
 RULES: dict[str, Rule] = {
     "call.started": call_started,
+    "move.requested": move_requested,
+    "move.quoted": move_quoted,
+    "move.booked": _job(
+        "Quote accepted", "{ref} is booked for {day}. We'll tell you when it's paid.", "provider_id"
+    ),
+    "move.paid": _job(
+        "Move paid", "{ref} is paid and held by AutoScope. Start the job on {day}.", "provider_id"
+    ),
     "listing.approved": listing_approved,
     "listing.rejected": listing_rejected,
     "listing.suspended": listing_suspended,

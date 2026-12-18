@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, Field
@@ -79,6 +79,9 @@ class JobOut(BaseModel):
         None, description="Time-limited link to the business logo (or photo)."
     )
     actions: list[str] = Field(default_factory=list)
+    scheduled_for: date | None = Field(
+        None, description="Set on a planned move booked from a quote: the moving day."
+    )
 
 
 class JobPage(BaseModel):
@@ -153,3 +156,69 @@ class SosJobOut(BaseModel):
     pickup_address: str
     waiting_minutes: int
     fare_minor: int
+
+
+# --- Haulage moves (planned transport, priced by quotes) ------------------------------
+class MoveIn(BaseModel):
+    kind: Literal["vehicle", "goods"] = "vehicle"
+    pickup: PlaceIn
+    drop: PlaceIn
+    move_date: date = Field(description="The day to collect. Today or up to 180 days ahead.")
+    description: str = Field(
+        "",
+        max_length=300,
+        examples=["Black Toyota Corolla 2014", "Generator and 20 bags of cement"],
+    )
+    vehicle_id: uuid.UUID | None = Field(None, description="A vehicle in your garage.")
+    vehicle_class: VehicleClass | None = Field(None, description="Vehicles only.")
+    drivable: bool | None = Field(None, description="Vehicles only: does it drive?")
+    notes: str | None = Field(None, max_length=500)
+
+
+class QuoteIn(BaseModel):
+    price_minor: int = Field(ge=100_00, le=100_000_000_00, description="In kobo.")
+    note: str | None = Field(None, max_length=500, examples=["Open carrier, 2 days to Abuja"])
+
+
+class QuoteOut(BaseModel):
+    id: uuid.UUID
+    provider_id: uuid.UUID
+    provider_name: str
+    provider_logo_url: str | None = None
+    jobs_done: int = Field(0, description="Haulage jobs this company has completed.")
+    price_minor: int
+    note: str | None
+    status: Literal["pending", "accepted", "declined", "withdrawn"]
+    updated_at: datetime
+
+
+class MoveOut(BaseModel):
+    id: uuid.UUID
+    ref: str = Field(examples=["MOV-7001"])
+    kind: Literal["vehicle", "goods"]
+    status: Literal["open", "booked", "cancelled", "expired"]
+    description: str
+    vehicle_class: VehicleClass | None
+    drivable: bool | None
+    notes: str | None
+    pickup: PlaceIn
+    drop: PlaceIn
+    distance_km: float
+    move_date: date
+    created_at: datetime
+    job_id: uuid.UUID | None
+    quote_count: int = Field(description="Quotes still on offer.")
+    quotes: list[QuoteOut] = Field(
+        default_factory=list, description="The customer sees every quote; a company only its own."
+    )
+    actions: list[str] = Field(default_factory=list)
+    mine: bool = Field(False, description="True for the customer who posted it.")
+
+
+class MoveList(BaseModel):
+    items: list[MoveOut]
+
+
+class BookedOut(BaseModel):
+    move: MoveOut
+    job: JobOut
