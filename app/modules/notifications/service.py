@@ -146,9 +146,17 @@ def _send_channels(db: Session, user: User, notice: Notice, notification_id: str
             elif notice.data.get("kind") == "message.sent" and notice.data.get("thread_id"):
                 push_data["thread_id"] = notice.data["thread_id"]
             title, body = "AutoScope", "You have a new update."
-            if notice.data.get("kind") == "call.started" and notice.data.get("call_id"):
-                # Ring the phone: the app opens the answer screen from `call_id`.
-                push_data["call_id"] = notice.data["call_id"]
+            kind = notice.data.get("kind")
+            if kind in ("call.started", "call.stopped") and notice.data.get("call_id"):
+                # A call push (data-only on Android, see fcm.py): `ringing` makes the app show
+                # its full-screen incoming-call screen; any other status stops the ringing.
+                push_data = {
+                    "type": "call",
+                    "call_id": notice.data["call_id"],
+                    "status": notice.data.get("status", "ringing"),
+                }
+                if kind == "call.started":
+                    push_data["caller_name"] = notice.data.get("caller_name", "AutoScope user")
                 title, body = "Incoming call", "Open AutoScope to answer."
             _try(
                 lambda: registry.get_push().send(tokens, title, body, push_data),

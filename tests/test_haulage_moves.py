@@ -193,3 +193,31 @@ def test_nearby_companies_are_notified_and_customer_hears_of_quotes(client, db, 
     _quote(client, near, move["id"], 350_000)
     told = client.get(f"{API}/me/notifications", headers=auth_headers(customer)).json()
     assert "₦350,000" in told["items"][0]["body"]
+
+
+def test_quotes_show_the_company_rating_from_reviews(client, db, customer):
+    company = _provider(client, db, 6.43, 3.42)
+    move = _post(client, customer)
+    quote = _quote(client, company, move["id"], 300_000).json()["quotes"][0]
+    assert quote["rating_average"] == 0.0 and quote["rating_count"] == 0
+    job = client.post(
+        f"{API}/haulage/moves/{move['id']}/quotes/{quote['id']}/accept",
+        headers=auth_headers(customer),
+    ).json()["job"]
+    _pay(client, customer, job)
+    for step in ("start", "pickup", "complete"):
+        client.post(f"{API}/haulage/jobs/{job['id']}/{step}", headers=auth_headers(company))
+    review = client.post(
+        f"{API}/reviews",
+        json={"transaction_ref": job["ref"], "rating": 4, "comment": "On time, careful."},
+        headers=auth_headers(customer),
+    )
+    assert review.status_code == 201, review.text
+
+    other = make_user(db, Role.VEHICLE_OWNER)
+    next_move = _post(client, other)
+    _quote(client, company, next_move["id"], 280_000)
+    seen = client.get(f"{API}/haulage/moves/{next_move['id']}", headers=auth_headers(other)).json()
+    assert seen["quotes"][0]["rating_average"] == 4.0
+    assert seen["quotes"][0]["rating_count"] == 1
+    assert seen["quotes"][0]["jobs_done"] == 1

@@ -70,9 +70,15 @@ def event_payload(call: Call) -> dict[str, Any]:
 
 
 def _tell_both(call: Call) -> None:
+    """Every change after ringing: both apps hear it live, and the callee's phone is told by
+    push to stop ringing (it may be locked, with the app closed)."""
     payload = event_payload(call)
     hub.broadcast(call.caller_id, payload)
     hub.broadcast(call.callee_id, payload)
+    publish(
+        "call.stopped", call_id=str(call.id), callee_id=str(call.callee_id),
+        status=call.status.value,
+    )  # fmt: skip
 
 
 def expire_if_stale(db: Session, call: Call) -> Call:
