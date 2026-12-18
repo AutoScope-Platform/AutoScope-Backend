@@ -24,7 +24,7 @@ import secrets
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core import audit
@@ -833,6 +833,27 @@ def _anonymise(db: Session, user: User) -> None:
     user.password_hash = hash_password(secrets.token_urlsafe(24))
     user.status = AccountStatus.SUSPENDED
     user.erased_at = utcnow()
+    _erase_marketplace_traces(db, user)
+
+
+def _erase_marketplace_traces(db: Session, user: User) -> None:
+    """What the person left on the marketplace: listings come down, and phones stop
+    receiving pushes; a tow company's last position is forgotten. (Imported here: those
+    modules import identity.)"""
+    from app.modules.catalog.models import Listing, ListingStatus  # noqa: PLC0415
+    from app.modules.haulage.models import ProviderLocation  # noqa: PLC0415
+    from app.modules.notifications.models import DeviceToken  # noqa: PLC0415
+
+    db.execute(delete(DeviceToken).where(DeviceToken.user_id == user.id))
+    db.execute(delete(ProviderLocation).where(ProviderLocation.user_id == user.id))
+    db.execute(
+        update(Listing)
+        .where(
+            Listing.seller_id == user.id,
+            Listing.status.not_in([ListingStatus.SOLD, ListingStatus.REMOVED]),
+        )
+        .values(status=ListingStatus.REMOVED)
+    )
 
 
 # ======================================================================================
