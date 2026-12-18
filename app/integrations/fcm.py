@@ -45,13 +45,7 @@ class FcmPush:
         headers = {"Authorization": f"Bearer {self._access_token()}"}
         accepted = 0
         for token in tokens:
-            message = {
-                "message": {
-                    "token": token,
-                    "notification": {"title": title, "body": body},
-                    "data": data or {},
-                }
-            }
+            message = {"message": _message(token, title, body, data or {})}
             try:
                 response = self._client.post(url, headers=headers, json=message)
             except httpx.HTTPError as exc:
@@ -60,3 +54,31 @@ class FcmPush:
             if response.status_code == 200:
                 accepted += 1
         return accepted
+
+
+def _message(token: str, title: str, body: str, data: dict[str, str]) -> dict:
+    """The FCM v1 message. Calls are special: on Android they go data-only at high priority,
+    so the app (even when closed) shows its own full-screen ringing screen with Answer and
+    Decline, the way phone and WhatsApp calls do; iPhones get a normal alert. A call push
+    with any status other than `ringing` only tells the phone to stop ringing."""
+    if data.get("type") != "call":
+        return {"token": token, "notification": {"title": title, "body": body}, "data": data}
+    ringing = data.get("status") == "ringing"
+    apns = (
+        {
+            "headers": {"apns-priority": "10", "apns-expiration": "0"},
+            "payload": {"aps": {"alert": {"title": title, "body": body}, "sound": "default"}},
+        }
+        if ringing
+        else {
+            "headers": {"apns-priority": "5", "apns-push-type": "background"},
+            "payload": {"aps": {"content-available": 1}},
+        }
+    )
+    return {
+        "token": token,
+        "data": data,
+        # A ring is only useful while the call rings (the server gives up after 45s).
+        "android": {"priority": "HIGH", "ttl": "45s"},
+        "apns": apns,
+    }

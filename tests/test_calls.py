@@ -141,4 +141,29 @@ def test_callee_gets_a_live_ring_and_a_push(client, db, pair, agora, monkeypatch
     assert ring == {
         "type": "call", "call_id": call_id, "status": "ringing", "caller_name": "Buyer Bola"
     }  # fmt: skip
-    assert sent == [("Incoming call", "Open AutoScope to answer.", {"call_id": call_id})]
+    ring = {"type": "call", "call_id": call_id, "status": "ringing", "caller_name": "Buyer Bola"}
+    assert sent == [("Incoming call", "Open AutoScope to answer.", ring)]
+
+    # When the caller hangs up, the callee's phone is told to stop ringing.
+    client.post(f"{API}/calls/{call_id}/end", headers=auth_headers(buyer))
+    assert sent[-1][2] == {"type": "call", "call_id": call_id, "status": "missed"}
+
+
+def test_fcm_call_pushes_are_data_only_on_android():
+    from app.integrations.fcm import _message
+
+    plain = _message("t", "AutoScope", "You have a new update.", {"notification_id": "n"})
+    assert plain["notification"]["title"] == "AutoScope" and "android" not in plain
+
+    ring = _message(
+        "t",
+        "Incoming call",
+        "Open AutoScope to answer.",
+        {"type": "call", "status": "ringing", "call_id": "c"},
+    )
+    assert "notification" not in ring
+    assert ring["android"] == {"priority": "HIGH", "ttl": "45s"}
+    assert ring["apns"]["payload"]["aps"]["alert"]["title"] == "Incoming call"
+
+    stop = _message("t", "Call ended", "", {"type": "call", "status": "missed", "call_id": "c"})
+    assert "notification" not in stop and stop["apns"]["payload"]["aps"] == {"content-available": 1}

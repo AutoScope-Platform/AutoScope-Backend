@@ -24,6 +24,7 @@ from app.modules.haulage.schemas import (
 )
 from app.modules.identity.deps import CurrentUser, require_capability, user_rate_limit
 from app.modules.identity.models import User
+from app.modules.reviews.models import RatingSummary
 
 router = APIRouter(tags=["Haulage moves"])
 
@@ -32,11 +33,15 @@ Provider = Depends(require_capability(Capability.OFFER_HAULAGE))
 POST_LIMIT = [Depends(user_rate_limit("move-post", 10, 3600))]
 
 
-def _quote(quote: MoveQuote, provider: User | None, done: int) -> QuoteOut:
+def _quote(
+    quote: MoveQuote, provider: User | None, done: int, rating: RatingSummary | None
+) -> QuoteOut:
     return QuoteOut(
         id=quote.id, provider_id=quote.provider_id,
         provider_name=provider.display_name if provider else "AutoScope company",
         provider_logo_url=provider.vendor_image_url if provider else None, jobs_done=done,
+        rating_average=round(rating.average, 1) if rating else 0.0,
+        rating_count=rating.count if rating else 0,
         price_minor=quote.price_minor, note=quote.note, status=quote.status.value,
         updated_at=quote.updated_at,
     )  # fmt: skip
@@ -52,6 +57,7 @@ def _move(db: Session, move: MoveRequest, viewer: User) -> MoveOut:
         quotes = [mine] if mine else []
     companies = {q.provider_id: db.get(User, q.provider_id) for q in quotes}
     done = moves.jobs_done(db, list(companies))
+    ratings = {q.provider_id: db.get(RatingSummary, q.provider_id) for q in quotes}
     actions: list[str] = []
     if owner and shown == "open":
         actions.append("cancel")
@@ -70,7 +76,10 @@ def _move(db: Session, move: MoveRequest, viewer: User) -> MoveOut:
         distance_km=move.distance_km, move_date=move.move_date, created_at=move.created_at,
         job_id=move.job_id if owner or move.status == MoveStatus.BOOKED else None,
         quote_count=moves.live_quote_count(db, move.id),
-        quotes=[_quote(q, companies.get(q.provider_id), done.get(q.provider_id, 0)) for q in quotes],
+        quotes=[
+            _quote(q, companies.get(q.provider_id), done.get(q.provider_id, 0), ratings.get(q.provider_id))
+            for q in quotes
+        ],
         actions=actions, mine=owner,
     )  # fmt: skip
 

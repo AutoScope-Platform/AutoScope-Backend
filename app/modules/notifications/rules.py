@@ -401,7 +401,20 @@ def call_started(db, p):
             _uid(p["callee_id"]),
             "Incoming call",
             f"{p['caller_name']} is calling you",
-            {"call_id": p["call_id"]},
+            {"call_id": p["call_id"], "caller_name": p["caller_name"], "status": "ringing"},
+            inbox=False,
+        )
+    ]
+
+
+def call_stopped(db, p):
+    """The call stopped ringing (answered, declined, hung up or missed): silence the phone."""
+    return [
+        Notice(
+            _uid(p["callee_id"]),
+            "Call ended",
+            "",
+            {"call_id": p["call_id"], "status": p["status"]},
             inbox=False,
         )
     ]
@@ -454,6 +467,7 @@ def user_status_changed(db, p):
 # event name -> rule
 RULES: dict[str, Rule] = {
     "call.started": call_started,
+    "call.stopped": call_stopped,
     "move.requested": move_requested,
     "move.quoted": move_quoted,
     "move.booked": _job(

@@ -186,6 +186,8 @@ class QuoteOut(BaseModel):
     provider_name: str
     provider_logo_url: str | None = None
     jobs_done: int = Field(0, description="Haulage jobs this company has completed.")
+    rating_average: float = Field(0.0, description="Average stars from reviews (0 when none).")
+    rating_count: int = Field(0, description="How many reviews the company has.")
     price_minor: int
     note: str | None
     status: Literal["pending", "accepted", "declined", "withdrawn"]

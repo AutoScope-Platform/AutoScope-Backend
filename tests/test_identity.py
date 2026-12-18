@@ -594,3 +594,32 @@ def test_demo_domains_are_ignored_in_production(monkeypatch):
         lambda: type("S", (), {"is_production": True, "otp_test_email_domains": "demo.ng"})(),
     )
     assert service._is_test_address("email", "kunle@demo.ng") is False
+
+
+def test_erase_account_takes_down_listings_pushes_and_location(client, db):
+    from app.modules.catalog.models import Listing, ListingStatus
+    from app.modules.haulage.models import ProviderLocation
+    from app.modules.notifications.models import DeviceToken
+    from tests.test_catalog import _listing
+    from tests.test_haulage import _provider
+
+    seller = make_user(db, Role.DEALER, kyc=KycStatus.APPROVED)
+    listing = _listing(client, seller)
+    client.post(
+        "/api/v1/me/devices",
+        json={"token": "fcm-token-erase-0001", "platform": "android"},
+        headers=auth_headers(seller),
+    )
+    tow = _provider(client, db, 6.43, 3.42)
+    assert db.get(ProviderLocation, tow.id) is not None
+
+    for user in (seller, tow):
+        r = client.request(
+            "DELETE", "/api/v1/me", headers=auth_headers(user), json={"password": PASSWORD}
+        )
+        assert r.status_code == 204
+
+    db.expire_all()
+    assert db.get(Listing, listing["id"]).status == ListingStatus.REMOVED
+    assert db.query(DeviceToken).filter(DeviceToken.user_id == seller.id).count() == 0
+    assert db.get(ProviderLocation, tow.id) is None
