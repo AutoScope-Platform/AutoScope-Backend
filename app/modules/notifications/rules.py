@@ -366,6 +366,18 @@ def review_created(db, p):
     ]
 
 
+def call_started(db, p):
+    return [
+        Notice(
+            _uid(p["callee_id"]),
+            "Incoming call",
+            f"{p['caller_name']} is calling you",
+            {"call_id": p["call_id"]},
+            inbox=False,
+        )
+    ]
+
+
 def message_sent(db, p):
     return [
         Notice(
@@ -412,6 +424,7 @@ def user_status_changed(db, p):
 
 # event name -> rule
 RULES: dict[str, Rule] = {
+    "call.started": call_started,
     "listing.approved": listing_approved,
     "listing.rejected": listing_rejected,
     "listing.suspended": listing_suspended,

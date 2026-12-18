@@ -113,6 +113,10 @@ class Settings(BaseSettings):
     smtp_password: str | None = None
     email_from: str = "AutoScope <no-reply@autoscope.ng>"
     fcm_service_account_json: str | None = None
+    # Agora voice calls (in-app calling). Both come from the Agora console project; the
+    # certificate signs short-lived call tokens and must stay on the server.
+    agora_app_id: str | None = None
+    agora_app_certificate: str | None = None
     # Comma-separated OAuth client ids whose ID tokens we accept. Google: the iOS, Android
     # and web client ids. Apple: the iOS bundle id (and the Services id if web sign-in is added).
     google_client_ids: str = ""
