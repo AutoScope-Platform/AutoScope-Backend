@@ -115,6 +115,9 @@ class Settings(BaseSettings):
     fcm_service_account_json: str | None = None
     # Agora voice calls (in-app calling). Both come from the Agora console project; the
     # certificate signs short-lived call tokens and must stay on the server.
+    # Driving directions (Google Routes API), asked by the server so the app needs no key.
+    # Use a server key restricted to this server's IP and to the Routes API only.
+    google_routes_api_key: str | None = None
     agora_app_id: str | None = None
     agora_app_certificate: str | None = None
     # Comma-separated OAuth client ids whose ID tokens we accept. Google: the iOS, Android
