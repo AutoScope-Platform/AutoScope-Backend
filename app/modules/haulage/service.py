@@ -75,6 +75,12 @@ MAX_ROUNDS = 4
 ACTIVE_STATUSES = (TxStatus.CONFIRMED, TxStatus.EN_ROUTE, TxStatus.IN_TRANSIT)
 
 
+def busy_today():
+    """SQL condition: a job keeps its company busy now, unless it is a planned move booked for
+    a later day (see moves.py): a move next week must not stop them taking tows today."""
+    return or_(HaulageJob.scheduled_for.is_(None), HaulageJob.scheduled_for <= utcnow().date())
+
+
 def _point(lat: float, lng: float):
     """A PostGIS geography value for a coordinate."""
     return func.ST_GeogFromText(f"SRID=4326;POINT({lng} {lat})")
@@ -148,7 +154,11 @@ def _active_job_of(db: Session, provider_id: uuid.UUID) -> HaulageJob | None:
     return db.scalar(
         select(HaulageJob)
         .join(Transaction, Transaction.id == HaulageJob.transaction_id)
-        .where(HaulageJob.provider_id == provider_id, Transaction.status.in_(ACTIVE_STATUSES))
+        .where(
+            HaulageJob.provider_id == provider_id,
+            Transaction.status.in_(ACTIVE_STATUSES),
+            busy_today(),
+        )
     )
 
 
@@ -225,7 +235,14 @@ def _on_payment_succeeded(event: Event) -> None:
         if job_id is None:
             return
         job, tx = _locked_job(db, job_id)
-        if tx.status == TxStatus.PENDING:
+        if tx.status == TxStatus.PENDING and job.provider_id is not None:
+            # A planned move booked from a quote: the company is already chosen.
+            from app.modules.haulage import moves  # noqa: PLC0415 - moves imports this module
+
+            moves.on_job_paid(db, job, tx)
+            db.commit()
+            hub.broadcast(job.id, tracking_payload(db, job))
+        elif tx.status == TxStatus.PENDING:
             tx.status = TxStatus.SEARCHING
             dispatch(db, job)
             db.commit()
@@ -251,7 +268,11 @@ def dispatch(db: Session, job: HaulageJob) -> int:
     busy = (
         select(HaulageJob.provider_id)
         .join(Transaction, Transaction.id == HaulageJob.transaction_id)
-        .where(Transaction.status.in_(ACTIVE_STATUSES), HaulageJob.provider_id.is_not(None))
+        .where(
+            Transaction.status.in_(ACTIVE_STATUSES),
+            HaulageJob.provider_id.is_not(None),
+            busy_today(),
+        )
     )
     already_offered = select(JobOffer.provider_id).where(JobOffer.job_id == job.id)
     rows = db.execute(
@@ -303,7 +324,11 @@ def nearby_trucks(
     busy = (
         select(HaulageJob.provider_id)
         .join(Transaction, Transaction.id == HaulageJob.transaction_id)
-        .where(Transaction.status.in_(ACTIVE_STATUSES), HaulageJob.provider_id.is_not(None))
+        .where(
+            Transaction.status.in_(ACTIVE_STATUSES),
+            HaulageJob.provider_id.is_not(None),
+            busy_today(),
+        )
     )
     now = utcnow()
     rows = db.execute(
@@ -567,6 +592,10 @@ def cancel_job(db: Session, customer: User, job_id: uuid.UUID, reason: str | Non
         raise Conflict("Check the existing payment before cancelling", code="payment_in_progress")
     job.tracking_session_id = None
     payments.cancel_and_refund(db, tx, reason=reason or "Job cancelled")
+    if job.scheduled_for is not None:
+        from app.modules.haulage import moves  # noqa: PLC0415 - moves imports this module
+
+        moves.on_job_cancelled(db, job)
     for offer in db.scalars(
         select(JobOffer).where(JobOffer.job_id == job.id, JobOffer.status == OfferStatus.PENDING)
     ):

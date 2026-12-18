@@ -25,6 +25,7 @@ from app.modules.admin.router import router as admin_router
 from app.modules.booking.router import router as booking_router
 from app.modules.calls.router import router as calls_router
 from app.modules.catalog.router import router as catalog_router
+from app.modules.haulage.moves_router import router as moves_router
 from app.modules.haulage.router import router as haulage_router
 from app.modules.identity.router import router as identity_router
 from app.modules.insurance.router import router as insurance_router
@@ -63,6 +64,7 @@ ROUTERS: list[APIRouter] = [
     catalog_router,
     booking_router,
     haulage_router,
+    moves_router,
     insurance_router,
     messaging_router,
     notifications_router,

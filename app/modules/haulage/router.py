@@ -83,6 +83,7 @@ def _out(db: Session, job: HaulageJob, user: User, tx=None) -> JobOut:
         drop=PlaceIn(latitude=job.drop_lat, longitude=job.drop_lng, address=job.drop_address),
         provider_name=provider.display_name if provider else None,
         provider_logo_url=provider.vendor_image_url if provider else None, actions=actions,
+        scheduled_for=job.scheduled_for,
     )  # fmt: skip
 
 
