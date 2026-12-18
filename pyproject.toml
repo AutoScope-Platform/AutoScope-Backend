@@ -33,6 +33,7 @@ dev = [
 ]
 
 [tool.ruff]
+extend-exclude = ["app/core/agora_token"]  # vendored from Agora, kept unchanged
 line-length = 100
 target-version = "py312"
 

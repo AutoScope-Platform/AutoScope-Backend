@@ -145,13 +145,13 @@ def _send_channels(db: Session, user: User, notice: Notice, notification_id: str
                 push_data["notification_id"] = notification_id
             elif notice.data.get("kind") == "message.sent" and notice.data.get("thread_id"):
                 push_data["thread_id"] = notice.data["thread_id"]
+            title, body = "AutoScope", "You have a new update."
+            if notice.data.get("kind") == "call.started" and notice.data.get("call_id"):
+                # Ring the phone: the app opens the answer screen from `call_id`.
+                push_data["call_id"] = notice.data["call_id"]
+                title, body = "Incoming call", "Open AutoScope to answer."
             _try(
-                lambda: registry.get_push().send(
-                    tokens,
-                    "AutoScope",
-                    "You have a new update.",
-                    push_data,
-                ),
+                lambda: registry.get_push().send(tokens, title, body, push_data),
                 "push",
                 user,
             )
