@@ -105,6 +105,22 @@ def test_grant_staff_role_super_admin_only(client, db):
     )
 
 
+def test_super_admin_removes_staff_access(client, db):
+    admin = make_user(db, Role.ADMIN)
+    support = make_user(db, Role.SUPPORT)
+    url = f"{API}/admin/users/{support.id}/staff-role/support"
+    assert client.delete(url, headers=auth_headers(support)).status_code == 403
+    r = client.delete(url, headers=auth_headers(admin))
+    assert r.status_code == 200 and "support" not in r.json()["roles"]
+    # Their access ends straight away, and the role can be given back later.
+    assert client.get(f"{API}/admin/kyc", headers=auth_headers(support)).status_code == 403
+    assert client.delete(url, headers=auth_headers(admin)).status_code == 404
+    assert client.post(url, headers=auth_headers(admin)).status_code == 200
+    # Nobody can remove their own staff access, so a Super admin always remains.
+    own = f"{API}/admin/users/{admin.id}/staff-role/admin"
+    assert client.delete(own, headers=auth_headers(admin)).status_code == 409
+
+
 def test_provider_analytics(client, db):
     _, mech, _ = _paid_sale(db)
     r = client.get(f"{API}/me/analytics", headers=auth_headers(mech))

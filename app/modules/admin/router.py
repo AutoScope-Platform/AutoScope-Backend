@@ -212,6 +212,20 @@ def grant_staff(
     return identity.grant_staff_role(db, user_id, role, admin=admin, ip=client_ip(request))
 
 
+@router.delete(
+    "/admin/users/{user_id}/staff-role/{role}",
+    response_model=UserOut,
+    summary="Take away someone's Support or Super admin access (Super admin only)",
+    description="Their staff access ends on their next request. You can't remove your own.",
+    responses=error_responses(400, 403, 404, 409),
+)
+def revoke_staff(
+    user_id: uuid.UUID, role: Role, request: Request,
+    admin: User = Depends(require_super_admin), db: Session = Depends(get_db),
+):  # fmt: skip
+    return identity.revoke_staff_role(db, user_id, role, admin=admin, ip=client_ip(request))
+
+
 @router.post(
     "/admin/users/{user_id}/remove",
     status_code=204,

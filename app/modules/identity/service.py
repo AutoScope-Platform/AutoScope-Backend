@@ -1244,6 +1244,35 @@ def grant_staff_role(
     return user
 
 
+def revoke_staff_role(
+    db: Session, user_id: uuid.UUID, role: Role, *, admin: User, ip: str | None
+) -> User:
+    """Super admins take a staff role away. Nobody can remove their own, so the console
+    always keeps at least one Super admin. Two-factor sign-in stays on."""
+    if role not in ADMIN_ROLES:
+        raise BadRequest("Only staff roles can be removed here", code="not_a_staff_role")
+    if user_id == admin.id:
+        raise Conflict("You can't remove your own staff access", code="own_staff_role")
+    user = get_user(db, user_id)
+    held = [r for r in user.roles if r.role == role]
+    if not held:
+        raise NotFound("That user doesn't have this role", code="role_not_found")
+    for r in held:
+        user.roles.remove(r)
+    audit.record(
+        db,
+        category=AuditCategory.ADMIN,
+        action=f"Removed {role.value} role",
+        actor_id=admin.id,
+        actor_name=admin.full_name,
+        target=user.ref,
+        ip_address=ip,
+    )
+    db.commit()
+    db.refresh(user)
+    return user
+
+
 # ======================================================================================
 # 9. Social sign-in (FR-1.2)
 # ======================================================================================
