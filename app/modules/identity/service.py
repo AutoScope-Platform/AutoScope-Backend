@@ -56,7 +56,7 @@ from app.core.security import (
     verify_password,
 )
 from app.core.uploads import checked_type
-from app.integrations import registry
+from app.integrations import email_templates, registry
 from app.integrations.base import IntegrationError, SocialIdentity, SocialTokenError
 from app.modules.identity.models import (
     REQUIRED_KYC_DOCS,
@@ -218,7 +218,10 @@ def _issue_otp(db: Session, user: User, purpose: OtpPurpose, *, reuse_pending: b
         if channel == "phone":
             registry.get_sms().send(destination, message)
         else:
-            registry.get_email().send(destination, "Your AutoScope verification code", message)
+            subject, text, html = email_templates.code_email(
+                code, settings.otp_ttl_minutes, str(purpose)
+            )
+            registry.get_email().send(destination, subject, text, html)
     except IntegrationError as exc:
         raise UnprocessableEntity(
             "We could not send the code right now. Please try again shortly.",

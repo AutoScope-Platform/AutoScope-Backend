@@ -18,6 +18,7 @@ import httpx
 
 from app.core.config import Settings
 from app.integrations.base import IntegrationError
+from app.integrations.email_templates import LOGO_CID, LOGO_PATH
 
 
 class TermiiSms:
@@ -66,6 +67,11 @@ class SmtpEmail:
         message.set_content(body)
         if html:
             message.add_alternative(html, subtype="html")
+            if f"cid:{LOGO_CID}" in html:
+                # Attach the logo inside the message so it shows without a public image address.
+                message.get_payload()[1].add_related(
+                    LOGO_PATH.read_bytes(), "image", "png", cid=f"<{LOGO_CID}>"
+                )
         try:
             with smtplib.SMTP(self._s.smtp_host, self._s.smtp_port, timeout=15) as server:
                 server.starttls()

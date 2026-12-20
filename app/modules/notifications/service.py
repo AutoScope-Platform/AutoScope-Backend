@@ -31,7 +31,7 @@ from app.core.events import Event, subscribe
 from app.core.pagination import paginate_cursor, paginate_page
 from app.core.permissions import Role
 from app.core.realtime import user_events
-from app.integrations import registry
+from app.integrations import email_templates, registry
 from app.modules.identity.models import AccountStatus, User, UserRole
 from app.modules.notifications.models import (
     Announcement,
@@ -172,9 +172,8 @@ def _send_channels(db: Session, user: User, notice: Notice, notification_id: str
             user,
         )
     if "email" in notice.channels and user.email:
-        _try(
-            lambda: registry.get_email().send(user.email, notice.title, notice.body), "email", user
-        )
+        text, html = email_templates.notice_email(notice.title, notice.body)
+        _try(lambda: registry.get_email().send(user.email, notice.title, text, html), "email", user)
 
 
 def _try(action, channel: str, user: User) -> None:
