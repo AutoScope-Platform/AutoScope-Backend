@@ -75,7 +75,8 @@ def _out(db: Session, job: HaulageJob, user: User, tx=None) -> JobOut:
             actions.extend([action, "share_location"])
     return JobOut(
         id=job.id, transaction_id=tx.id, ref=tx.ref, status=tx.status, escrow_status=tx.escrow_status,
-        is_sos=job.is_sos, payment_due=tx.payment_due, customer_id=job.customer_id,
+        is_sos=job.is_sos, payment_due=tx.payment_due, pay_later=job.pay_later,
+        customer_id=job.customer_id,
         provider_id=job.provider_id, vehicle_description=job.vehicle_description,
         vehicle_class=job.vehicle_class, pickup_address=job.pickup_address,
         drop_address=job.drop_address, distance_km=job.distance_km, fare_minor=job.fare_minor,
@@ -135,8 +136,9 @@ def estimate(
     response_model=JobOut,
     status_code=status.HTTP_201_CREATED,
     summary="Request a tow or SOS",
-    description="Pay the fare with `POST /payments` using the returned `transaction_id`; "
-    "dispatch to nearby providers starts when payment succeeds.",
+    description="Pay now: pay the fare with `POST /payments` using the returned "
+    "`transaction_id`; dispatch starts when payment succeeds. With `pay_later`, dispatch starts "
+    "at once and the fare is due once a truck accepts, before the car is loaded.",
     responses=error_responses(404, 422),
 )
 def request_job(
@@ -152,7 +154,7 @@ def request_job(
             drop=(body.drop.latitude, body.drop.longitude, body.drop.address),
             vehicle_id=body.vehicle_id, vehicle_description=body.vehicle_description,
             notes=body.notes, sos=body.sos, vehicle_class=body.vehicle_class,
-            expected_fare_minor=body.expected_fare_minor,
+            expected_fare_minor=body.expected_fare_minor, pay_later=body.pay_later,
         )  # fmt: skip
         return _out(db, job, user).model_dump(mode="json")
 
