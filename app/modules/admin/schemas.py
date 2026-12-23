@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.audit import AuditCategory
+from app.modules.identity.schemas import KycOut
+from app.modules.payments.schemas import TransactionOut
 
 
 class UserCounts(BaseModel):
@@ -113,3 +116,86 @@ class RiskFlagPage(BaseModel):
 
 class RemoveUserIn(BaseModel):
     reason: str = Field(min_length=3, max_length=300, description="Kept in the audit log.")
+
+
+# --- Business profile and order detail (admin console) -----------------------------------
+class BankOut(BaseModel):
+    bank_name: str
+    bank_code: str
+    account_name: str
+    account_last4: str = Field(description="Only the last 4 digits are shown to staff.")
+
+
+class BusinessProfileOut(BaseModel):
+    user_id: uuid.UUID
+    business_name: str | None
+    contact_name: str
+    city: str | None
+    logo_url: str | None
+    photo_url: str | None
+    verified_at: datetime | None
+    bank: BankOut | None
+    kyc: KycOut | None = Field(description="Latest verification, with short-lived file links.")
+    listings: dict[str, int] = Field(description="Listing count by status.")
+    live_listings: int
+    orders_as_customer: int
+    orders_as_provider: int
+    rating_average: float | None
+    rating_count: int
+
+
+class PartyOut(BaseModel):
+    id: uuid.UUID
+    ref: str
+    name: str
+    contact_name: str
+    email: str | None
+    phone: str | None
+    city: str | None
+    kyc_status: str
+
+
+class TxPaymentOut(BaseModel):
+    reference: str
+    method: str
+    gateway: str
+    status: str
+    amount_minor: int
+    paid_at: datetime | None
+    created_at: datetime
+
+
+class TxRefundOut(BaseModel):
+    amount_minor: int
+    reason: str
+    created_at: datetime
+
+
+class TxDisputeOut(BaseModel):
+    id: uuid.UUID
+    ref: str
+    status: str
+    reason: str
+    outcome: str | None
+    created_at: datetime
+
+
+class TimelineEntryOut(BaseModel):
+    at: datetime
+    label: str
+    by: str | None = None
+
+
+class AdminTransactionDetailOut(BaseModel):
+    transaction: TransactionOut
+    customer: PartyOut | None
+    provider: PartyOut | None
+    commission_rate_bps: int | None
+    provider_net_minor: int | None
+    uses_escrow: bool
+    released_at: datetime | None
+    details: dict[str, Any] = Field(description="What was bought or booked; depends on the kind.")
+    payments: list[TxPaymentOut]
+    refunds: list[TxRefundOut]
+    disputes: list[TxDisputeOut]
+    timeline: list[TimelineEntryOut]

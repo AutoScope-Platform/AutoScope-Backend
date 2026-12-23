@@ -304,9 +304,14 @@ def search_all(
     q: str | None,
     page: int,
     page_size: int,
+    user_id: uuid.UUID | None = None,
 ) -> tuple[list[Transaction], int]:
-    """Admin 'Orders, bookings and jobs' table."""
+    """Admin 'Orders, bookings and jobs' table. `user_id`: as customer or provider."""
     stmt = select(Transaction)
+    if user_id is not None:
+        stmt = stmt.where(
+            (Transaction.customer_id == user_id) | (Transaction.provider_id == user_id)
+        )
     if kind:
         stmt = stmt.where(Transaction.kind == kind)
     if status:

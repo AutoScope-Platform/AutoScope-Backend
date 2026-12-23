@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, File, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.core.db import get_db
-from app.core.errors import error_responses
+from app.core.errors import NotFound, error_responses
 from app.core.legal import insurance_disclosure
 from app.core.permissions import ADMIN_ROLES, Capability
 from app.core.ratelimit import client_ip
@@ -440,12 +440,13 @@ def admin_queue(
     admin: User = Depends(require_admin),
     status: ListingStatus | None = None,
     flagged: bool = False,
+    seller_id: uuid.UUID | None = Query(None, description="One business's listings."),
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> ReviewQueueOut:
     rows, total = service.review_queue(
-        db, status=status, flagged=flagged, page=page, page_size=page_size
+        db, status=status, flagged=flagged, page=page, page_size=page_size, seller_id=seller_id
     )
     return ReviewQueueOut(
         items=_listings_out(db, rows, admin), total=total, counts=service.review_counts(db)
@@ -487,6 +488,39 @@ def admin_suspend(
     listing = service.suspend_listing(
         db, listing_id, reason=body.reason, admin=admin, ip=client_ip(request)
     )
+    return _one(db, listing, admin)
+
+
+@router.get(
+    "/admin/listings/{listing_id}",
+    response_model=ListingOut,
+    summary="One listing in any status, with its photos and fraud signals (admin)",
+    responses=error_responses(404),
+)
+def admin_listing(
+    listing_id: uuid.UUID,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    listing = db.get(Listing, listing_id)
+    if listing is None:
+        raise NotFound("Listing not found", code="listing_not_found")
+    return _one(db, listing, admin)
+
+
+@router.post(
+    "/admin/listings/{listing_id}/reinstate",
+    response_model=ListingOut,
+    summary="Put a taken-down listing back on sale",
+    responses=error_responses(404),
+)
+def admin_reinstate(
+    listing_id: uuid.UUID,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    listing = service.reinstate_listing(db, listing_id, admin=admin, ip=client_ip(request))
     return _one(db, listing, admin)
 
 

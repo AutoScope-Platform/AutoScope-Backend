@@ -390,12 +390,13 @@ def admin_transactions(
     kind: TransactionKind | None = None,
     status: TxStatus | None = None,
     q: str | None = Query(None, description="Reference number, e.g. ORD-80312 or 80312."),
+    user_id: uuid.UUID | None = Query(None, description="One person's, as customer or provider."),
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> AdminTransactionPage:
     rows, total = service.search_all(
-        db, kind=kind, status=status, q=q, page=page, page_size=page_size
+        db, kind=kind, status=status, q=q, page=page, page_size=page_size, user_id=user_id
     )
     return AdminTransactionPage(
         items=[TransactionOut.model_validate(r) for r in rows],

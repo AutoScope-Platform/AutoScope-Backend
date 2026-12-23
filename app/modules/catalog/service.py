@@ -958,10 +958,26 @@ def respond_to_inquiry(
 # 6. Admin review
 # ======================================================================================
 def review_queue(
-    db: Session, *, status: ListingStatus | None, flagged: bool, page: int, page_size: int
+    db: Session,
+    *,
+    status: ListingStatus | None,
+    flagged: bool,
+    page: int,
+    page_size: int,
+    seller_id: uuid.UUID | None = None,
 ) -> tuple[list[Listing], int]:
     """The 'Listing review' screen: pending by default, oldest first. `flagged` shows only
-    listings with fraud signals."""
+    listings with fraud signals. With `seller_id`, one business's listings in any status
+    (unless a status is given), newest first."""
+    if seller_id is not None:
+        stmt = select(Listing).where(
+            Listing.seller_id == seller_id, Listing.status != ListingStatus.REMOVED
+        )
+        if status:
+            stmt = stmt.where(Listing.status == status)
+        return paginate_page(
+            db, stmt.order_by(Listing.created_at.desc()), page=page, page_size=page_size
+        )
     stmt = select(Listing).where(Listing.status == (status or ListingStatus.PENDING))
     if flagged:
         stmt = stmt.where(func.jsonb_array_length(Listing.fraud_signals) > 0)
@@ -1045,6 +1061,27 @@ def suspend_listing(
     )
     db.commit()
     publish("listing.suspended", listing_id=str(listing.id), seller_id=str(listing.seller_id))
+    return listing
+
+
+def reinstate_listing(
+    db: Session, listing_id: uuid.UUID, *, admin: User, ip: str | None
+) -> Listing:
+    """Put a listing that staff took down back on sale."""
+    listing = db.get(Listing, listing_id)
+    if listing is None or listing.status != ListingStatus.SUSPENDED:
+        raise NotFound("No taken-down listing with that id", code="listing_not_found")
+    listing.status, listing.rejection_reason = ListingStatus.LIVE, None
+    audit.record(
+        db,
+        category=AuditCategory.ADMIN,
+        action="Restored listing",
+        actor_id=admin.id,
+        actor_name=admin.full_name,
+        target=listing.ref,
+        ip_address=ip,
+    )
+    db.commit()
     return listing
 
 
