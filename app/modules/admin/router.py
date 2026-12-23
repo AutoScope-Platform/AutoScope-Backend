@@ -18,10 +18,12 @@ from app.core.db import get_db
 from app.core.errors import error_responses
 from app.core.permissions import Capability, Role
 from app.core.ratelimit import client_ip
-from app.modules.admin import service
+from app.modules.admin import details, service
 from app.modules.admin.schemas import (
+    AdminTransactionDetailOut,
     AnalyticsOut,
     AuditPage,
+    BusinessProfileOut,
     OverviewOut,
     RemoveUserIn,
     RiskFlagOut,
@@ -133,14 +135,15 @@ def kyc_decision(
 @router.get(
     "/admin/users",
     summary="Users table",
-    description="`account` is one of: active, suspended, verification_pending, verification_rejected.",
+    description="`account` is one of: active, suspended, verification_pending, verification_rejected, verification_not_submitted.",
     dependencies=[Depends(require_admin)],
 )
 def users(
     q: str | None = Query(None, description="Name, business, e-mail or phone."),
     role: Role | None = None,
     account: str | None = Query(
-        None, pattern="^(active|suspended|verification_pending|verification_rejected)$"
+        None,
+        pattern="^(active|suspended|verification_pending|verification_rejected|verification_not_submitted)$",
     ),
     page: int = Query(1, ge=1),
     page_size: int = Query(15, ge=1, le=100),
@@ -166,6 +169,28 @@ def users(
 )
 def user_detail(user_id: uuid.UUID, db: Session = Depends(get_db)):
     return identity.get_user(db, user_id)
+
+
+@router.get(
+    "/admin/users/{user_id}/business",
+    response_model=BusinessProfileOut,
+    summary="A business's profile: logo, payout bank (masked), latest verification with files",
+    responses=error_responses(404),
+    dependencies=[Depends(require_admin)],
+)
+def business_profile(user_id: uuid.UUID, db: Session = Depends(get_db)):
+    return details.business_profile(db, user_id)
+
+
+@router.get(
+    "/admin/transactions/{reference}",
+    response_model=AdminTransactionDetailOut,
+    summary="One order, booking, job or policy: people, money, payments, disputes, history",
+    responses=error_responses(404),
+    dependencies=[Depends(require_admin)],
+)
+def transaction_detail(reference: str, db: Session = Depends(get_db)):
+    return details.transaction_detail(db, reference)
 
 
 @router.post(

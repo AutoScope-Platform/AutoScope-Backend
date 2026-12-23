@@ -1194,6 +1194,8 @@ def search_users(
         stmt = stmt.where(User.kyc_status == KycStatus.PENDING)
     elif account == "verification_rejected":
         stmt = stmt.where(User.kyc_status == KycStatus.REJECTED)
+    elif account == "verification_not_submitted":
+        stmt = stmt.where(User.kyc_status == KycStatus.NOT_SUBMITTED)
     elif account:
         raise BadRequest("Unknown account filter", code="invalid_filter")
     return paginate_page(db, stmt.order_by(User.created_at.desc()), page=page, page_size=page_size)
