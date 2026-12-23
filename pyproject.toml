@@ -24,6 +24,7 @@ dependencies = [
     "requests>=2.32",
     "azure-storage-blob>=12.19",
     "azure-monitor-opentelemetry>=1.6",
+    "pillow>=11,<13",
 ]
 
 [dependency-groups]

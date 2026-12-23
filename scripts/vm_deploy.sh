@@ -155,6 +155,11 @@ if [[ "${SEED:-0}" == "1" ]]; then
   "${SSH[@]}" "cd $APP_DIR/code/deploy/vm && sg docker -c 'docker compose exec -T api python -m app.seed'" 2>&1 | tail -3
 fi
 
+# Card-size copies of photos uploaded before thumbnails existed. Does nothing once all
+# photos have one, so it is safe on every deploy.
+step "Making missing photo thumbnails"
+"${SSH[@]}" "cd $APP_DIR/code/deploy/vm && sg docker -c 'docker compose exec -T api python -m app.thumbnails'" 2>&1 | tail -1
+
 cat <<EOF
 
 Done. Staging is live:
