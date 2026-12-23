@@ -179,6 +179,8 @@ class RefreshToken(UUIDPrimaryKey, Timestamps, Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Set when the token was swapped for a new one (not on sign-out), for the replay grace.
+    rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     client: Mapped[str | None] = mapped_column(String(40))  # "web-console" | "mobile-app"
 
 

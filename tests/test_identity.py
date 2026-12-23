@@ -183,11 +183,63 @@ def test_refresh_rotates_and_reuse_revokes_everything(client, db):
     new_refresh = second.json()["refresh_token"]
     assert new_refresh != first["refresh_token"]
 
-    # Replaying the old token is treated as theft: the new token dies too.
+    # Replaying the old token long after it was swapped is treated as theft: the new one dies too.
+    from datetime import timedelta
+
+    from app.core.security import hash_token
+    from app.modules.identity.models import RefreshToken
+
+    old = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(first["refresh_token"]))
+    )
+    old.rotated_at = old.rotated_at - timedelta(minutes=10)
+    db.commit()
     replay = client.post("/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]})
     assert replay.status_code == 401
     after = client.post("/api/v1/auth/refresh", json={"refresh_token": new_refresh})
     assert after.status_code == 401
+
+
+def test_a_quick_retry_after_a_lost_reply_keeps_the_user_signed_in(client, db):
+    make_user(db, email="retry@example.com")
+    first = login_tokens(client, "retry@example.com")
+    lost = client.post("/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert lost.status_code == 200  # the phone never saw this answer
+    retry = client.post("/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert retry.status_code == 200
+    # Both new tokens still work: nobody was signed out.
+    for tokens in (lost.json(), retry.json()):
+        r = client.post("/api/v1/auth/refresh", json={"refresh_token": tokens["refresh_token"]})
+        assert r.status_code == 200
+
+
+def test_sessions_slide_so_active_users_stay_signed_in(client, db):
+    from datetime import timedelta
+
+    from app.core.db import utcnow
+    from app.core.security import hash_token
+    from app.modules.identity.models import RefreshToken
+
+    make_user(db, email="slide@example.com")
+    first = client.post(
+        "/api/v1/auth/login",
+        json={"identifier": "slide@example.com", "password": PASSWORD, "remember_me": True},
+    ).json()["tokens"]
+    row = db.scalar(
+        select(RefreshToken).where(RefreshToken.token_hash == hash_token(first["refresh_token"]))
+    )
+    row.created_at = row.created_at - timedelta(days=25)
+    row.expires_at = row.expires_at - timedelta(days=25)  # 5 days left
+    db.commit()
+    renewed = client.post("/api/v1/auth/refresh", json={"refresh_token": first["refresh_token"]})
+    assert renewed.status_code == 200
+    db.expire_all()
+    new = db.scalar(
+        select(RefreshToken).where(
+            RefreshToken.token_hash == hash_token(renewed.json()["refresh_token"])
+        )
+    )
+    assert new.expires_at > utcnow() + timedelta(days=29)
 
 
 def test_staff_session_expires_after_idle_period(client, db):

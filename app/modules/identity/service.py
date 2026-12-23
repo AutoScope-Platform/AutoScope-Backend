@@ -297,12 +297,20 @@ def _revoke_all_tokens(db: Session, user_id: uuid.UUID) -> None:
         token.revoked_at = now
 
 
+# A phone that lost the answer to a refresh (weak signal) sends the same token again. Within
+# this window that is treated as a retry, not theft, so people are not signed out everywhere.
+ROTATION_GRACE = timedelta(minutes=2)
+
+
 def refresh_tokens(
     db: Session, refresh_token: str, *, ip: str | None, client: str | None
 ) -> TokenOut:
     """Exchange a refresh token for a new pair (rotation).
 
-    * A token that was already used is a sign of theft: every session of that user is revoked.
+    * Customer and business sessions slide: each refresh starts a new full lifetime, so anyone
+      who opens the app at least once a month stays signed in.
+    * A token that was already used is a sign of theft: every session of that user is revoked,
+      unless it was rotated moments ago (`ROTATION_GRACE`), which is a retry after a lost reply.
     * Staff sessions end after `admin_session_idle_minutes` without a refresh (the dashboard's
       "signed out after 30 minutes of inactivity").
     """
@@ -314,13 +322,20 @@ def refresh_tokens(
     if token is None:
         raise Unauthorized("Please sign in again", code="invalid_refresh_token")
     user = db.get(User, token.user_id)
-    if token.revoked_at is not None:
+    staff = user is not None and user.has_role(*ADMIN_ROLES)
+    retry = (
+        token.revoked_at is not None
+        and token.rotated_at is not None
+        and not staff
+        and now - token.rotated_at <= ROTATION_GRACE
+    )
+    if token.revoked_at is not None and not retry:
         _revoke_all_tokens(db, token.user_id)
         db.commit()
         raise Unauthorized("Please sign in again", code="invalid_refresh_token")
     if token.expires_at <= now or user is None or user.status != AccountStatus.ACTIVE:
         raise Unauthorized("Please sign in again", code="invalid_refresh_token")
-    if user.has_role(*ADMIN_ROLES):
+    if staff:
         idle = now - (token.last_used_at or token.created_at)
         if idle > timedelta(minutes=settings.admin_session_idle_minutes):
             token.revoked_at = now
@@ -337,10 +352,14 @@ def refresh_tokens(
             raise Unauthorized(
                 "Your session expired. Please sign in again.", code="session_expired"
             )
-    token.revoked_at = now
-    response = _token_response(
-        db, user, remember_me=True, client=client, expires_at=token.expires_at
-    )
+    if token.revoked_at is None:
+        token.revoked_at = token.rotated_at = now
+    # Staff keep the expiry of their sign-in; everyone else gets a fresh full lifetime.
+    # Sessions started without "remember me" stay short (1 day); the rest get the full lifetime.
+    short = token.expires_at - token.created_at <= timedelta(days=1, minutes=5)
+    lifetime = timedelta(days=1 if short else settings.refresh_token_days)
+    expires_at = token.expires_at if staff else now + lifetime
+    response = _token_response(db, user, remember_me=True, client=client, expires_at=expires_at)
     db.commit()
     return response
 
