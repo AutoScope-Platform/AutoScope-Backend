@@ -32,6 +32,7 @@ from app.modules.catalog import service as catalog
 from app.modules.haulage.models import (
     HaulageJob,
     JobOffer,
+    MoveQuote,
     OfferStatus,
     ProviderLocation,
 )
@@ -351,7 +352,7 @@ def nearby_trucks(
         .order_by(distance)
         .limit(limit)
     ).all()
-    return [
+    items = [
         {
             "provider_id": user.id,
             "name": user.display_name,
@@ -362,6 +363,21 @@ def nearby_trucks(
         }
         for loc, user, metres in rows
     ]
+    haulers = _haulers(db, [user.id for _, user, _ in rows])
+    for item in items:
+        item["haulage"] = item["provider_id"] in haulers
+    return items
+
+
+def _haulers(db: Session, provider_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    """Companies that also carry goods and cars (they have quoted on a haulage move)."""
+    if not provider_ids:
+        return set()
+    return set(
+        db.scalars(
+            select(MoveQuote.provider_id).where(MoveQuote.provider_id.in_(provider_ids)).distinct()
+        )
+    )
 
 
 def redispatch_searching(db: Session) -> int:
