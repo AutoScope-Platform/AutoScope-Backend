@@ -23,6 +23,7 @@ from sqlalchemy import (
     Integer,
     String,
     UniqueConstraint,
+    false,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -60,6 +61,9 @@ class HaulageJob(UUIDPrimaryKey, Timestamps, Base):
         ForeignKey("users.id", ondelete="RESTRICT"), index=True
     )
     is_sos: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    # Pay after: the search starts unpaid; the fare is due once a truck accepts and must be
+    # paid in the app before the driver loads the car.
+    pay_later: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     vehicle_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("vehicles.id", ondelete="SET NULL")
     )

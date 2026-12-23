@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -324,3 +325,45 @@ def test_customer_sees_which_companies_got_and_opened_the_request(client, db, cu
         ).status_code
         == 404
     )
+
+
+def test_pay_after_searches_at_once_and_needs_payment_before_loading(client, db, customer):
+    truck = _provider(client, db, 6.43, 3.42)
+    r = client.post(
+        f"{API}/haulage/jobs",
+        json={"pickup": VI, "drop": IKEJA, "vehicle_description": "Corolla", "pay_later": True},
+        headers=auth_headers(customer),
+    )
+    assert r.status_code == 201, r.text
+    job = r.json()
+    assert job["status"] == "searching" and job["pay_later"] is True
+    assert "pay" not in job["actions"]  # nothing to pay until a truck accepts
+    offer = _offers(client, truck)[0]  # dispatched without payment
+    accepted = client.post(
+        f"{API}/haulage/offers/{offer['offer_id']}/accept", headers=auth_headers(truck)
+    )
+    assert accepted.status_code == 200
+    mine = client.get(f"{API}/haulage/jobs/{job['id']}", headers=auth_headers(customer)).json()
+    assert "pay" in mine["actions"] and mine["payment_due"] is True
+
+    path = f"{API}/haulage/jobs/{job['id']}"
+    client.post(f"{path}/start", headers=auth_headers(truck))
+    blocked = client.post(f"{path}/pickup", headers=auth_headers(truck))
+    assert blocked.status_code == 422 and blocked.json()["error"]["code"] == "payment_required"
+    _pay(client, customer, job)
+    loaded = client.post(f"{path}/pickup", headers=auth_headers(truck))
+    assert loaded.status_code == 200 and loaded.json()["escrow_status"] == "held"
+
+
+def test_requests_nobody_takes_are_cancelled_after_30_minutes(client, db, customer):
+    from app.modules.payments.models import Transaction
+
+    job = _request(client, customer)
+    _pay(client, customer, job)
+    tx = db.get(Transaction, uuid.UUID(job["transaction_id"]))
+    tx.paid_at = tx.paid_at - timedelta(minutes=31)
+    db.commit()
+    service.redispatch_searching(db)
+    db.expire_all()
+    after = client.get(f"{API}/haulage/jobs/{job['id']}", headers=auth_headers(customer)).json()
+    assert after["status"] == "cancelled" and after["escrow_status"] == "refunded"

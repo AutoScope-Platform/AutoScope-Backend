@@ -55,6 +55,11 @@ class JobIn(BaseModel):
         "car",
         description="motorcycle, car, suv, van (incl. pick-ups, minibuses) or truck (incl. buses).",
     )
+    pay_later: bool = Field(
+        False,
+        description="Pay after: the search starts now; pay in the app once a truck accepts, "
+        "before the car is loaded. Otherwise pay first and the search starts after payment.",
+    )
 
 
 class JobOut(BaseModel):
@@ -65,6 +70,7 @@ class JobOut(BaseModel):
     escrow_status: EscrowStatus
     is_sos: bool
     payment_due: bool
+    pay_later: bool = False
     customer_id: uuid.UUID
     provider_id: uuid.UUID | None
     vehicle_description: str
@@ -242,4 +248,6 @@ class SearchProgressOut(BaseModel):
     round: int
     max_rounds: int
     radius_km: float
+    pay_later: bool = False
+    gives_up_at: datetime = Field(description="The request is cancelled if nobody accepts by then.")
     companies: list[SearchCompanyOut]

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 from app.core import db as db_module
 from app.core.db import utcnow
 from app.core.errors import Conflict, Forbidden, NotFound, UnprocessableEntity
-from app.core.events import Event, publish, subscribe
+from app.core.events import Event, publish, publish_after_commit, subscribe
 from app.core.pagination import paginate_cursor
 from app.core.permissions import ADMIN_ROLES, Role
 from app.core.realtime import Hub
@@ -73,6 +73,7 @@ ETA_FRESH_FOR = timedelta(seconds=60)
 CANCELLABLE = (TxStatus.PENDING, TxStatus.SEARCHING, TxStatus.CONFIRMED, TxStatus.EN_ROUTE)
 LOCATION_FRESH_FOR = timedelta(minutes=30)  # ignore providers whose app went quiet
 MAX_ROUNDS = 4
+SEARCH_TIMEOUT = timedelta(minutes=30)  # then the request is cancelled (refunded if paid)
 ACTIVE_STATUSES = (TxStatus.CONFIRMED, TxStatus.EN_ROUTE, TxStatus.IN_TRANSIT)
 
 
@@ -178,9 +179,11 @@ def request_job(
     sos: bool,
     vehicle_class: str = "car",
     expected_fare_minor: int | None = None,
+    pay_later: bool = False,
 ) -> HaulageJob:
-    """Create a job and its transaction. The customer then pays the fare (`POST /payments`);
-    dispatch starts when the payment succeeds."""
+    """Create a job and its transaction. Pay now: the customer pays the fare
+    (`POST /payments`) and dispatch starts when the payment succeeds. Pay after: dispatch
+    starts at once and the fare is due when a truck accepts (before the car is loaded)."""
     if vehicle_id:
         vehicle = catalog.get_vehicle(db, customer, vehicle_id)
         vehicle_description = (
@@ -196,12 +199,13 @@ def request_job(
         provider_id=None,
         amount_minor=fare,
         is_sos=sos,
-        payment_due=True,
+        payment_due=not pay_later,
     )
     job = HaulageJob(
         transaction_id=tx.id,
         customer_id=customer.id,
         is_sos=sos,
+        pay_later=pay_later,
         vehicle_id=vehicle_id,
         vehicle_description=vehicle_description,
         vehicle_class=vehicle_class,
@@ -218,6 +222,12 @@ def request_job(
     )
     db.add(job)
     db.flush()
+    if pay_later:
+        tx.status = TxStatus.SEARCHING
+        dispatch(db, job)
+        publish_after_commit(
+            db, "job.searching", job_id=str(job.id), customer_id=str(job.customer_id), sos=sos
+        )
     return job
 
 
@@ -382,8 +392,30 @@ def _haulers(db: Session, provider_ids: list[uuid.UUID]) -> set[uuid.UUID]:
 
 def redispatch_searching(db: Session) -> int:
     """Scheduled job (`app/worker.py`, every minute): expire stale offers and search again,
-    over a wider area, for jobs still without a provider. Returns the number of new offers."""
+    over a wider area, for jobs still without a provider. Jobs nobody took within
+    `SEARCH_TIMEOUT` are cancelled (refunded if paid). Returns the number of new offers."""
     now = utcnow()
+    for job, tx in db.execute(
+        select(HaulageJob, Transaction)
+        .join(Transaction, Transaction.id == HaulageJob.transaction_id)
+        .where(
+            Transaction.status == TxStatus.SEARCHING,
+            HaulageJob.provider_id.is_(None),
+            HaulageJob.scheduled_for.is_(None),
+            func.coalesce(Transaction.paid_at, Transaction.created_at) <= now - SEARCH_TIMEOUT,
+        )
+    ).all():
+        payments.cancel_and_refund(db, tx, reason="No tow truck accepted in time")
+        for offer in db.scalars(
+            select(JobOffer).where(
+                JobOffer.job_id == job.id, JobOffer.status == OfferStatus.PENDING
+            )
+        ):
+            offer.status = OfferStatus.EXPIRED
+        publish_after_commit(
+            db, "job.timed_out", job_id=str(job.id), customer_id=str(job.customer_id)
+        )
+    db.flush()
     for offer in db.scalars(
         select(JobOffer).where(JobOffer.status == OfferStatus.PENDING, JobOffer.expires_at <= now)
     ):
@@ -447,6 +479,8 @@ def search_progress(db: Session, job: HaulageJob) -> dict:
         "round": job.dispatch_rounds,
         "max_rounds": MAX_ROUNDS,
         "radius_km": radius,
+        "pay_later": job.pay_later,
+        "gives_up_at": (tx.paid_at or tx.created_at) + SEARCH_TIMEOUT,
         "companies": [
             {
                 "name": user.display_name,
@@ -488,6 +522,8 @@ def accept_offer(db: Session, provider: User, offer_id: uuid.UUID) -> HaulageJob
         raise UnprocessableEntity("Go online before accepting an offer", code="presence_expired")
     job.provider_id, job.accepted_at = provider.id, utcnow()
     tx.provider_id, tx.status = provider.id, TxStatus.CONFIRMED
+    if job.pay_later and tx.paid_at is None:
+        tx.payment_due = True  # the customer pays in the app before the car is loaded
     for other in db.scalars(select(JobOffer).where(JobOffer.job_id == job.id)):
         other.status = OfferStatus.ACCEPTED if other.id == offer.id else OfferStatus.EXPIRED
     if location:
@@ -611,6 +647,11 @@ def pick_up(db: Session, provider: User, job_id: uuid.UUID) -> HaulageJob:
     """Vehicle loaded, heading to the drop-off."""
     job, tx = _provider_job(db, provider, job_id)
     _need(tx, TxStatus.EN_ROUTE)
+    if tx.paid_at is None:
+        raise UnprocessableEntity(
+            "The customer hasn't paid yet. Ask them to tap Pay in the app, then load the car.",
+            code="payment_required",
+        )
     tx.status, job.picked_up_at = TxStatus.IN_TRANSIT, utcnow()
     db.commit()
     publish("job.in_transit", job_id=str(job.id), customer_id=str(job.customer_id))
