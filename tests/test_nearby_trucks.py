@@ -84,3 +84,16 @@ def test_bad_input_and_rate_limit(client, monkeypatch):
         monkeypatch.delenv("RATE_LIMIT_ENABLED")
         get_settings.cache_clear()
         reset_counters()
+
+
+def test_companies_that_quote_on_moves_are_marked_as_haulage(client, db):
+    from tests.test_haulage_moves import _post, _quote
+
+    tow_only = _provider(client, db, KANO[0] + 0.01, KANO[1])
+    hauler = _provider(client, db, KANO[0] + 0.02, KANO[1])
+    customer = make_user(db, Role.VEHICLE_OWNER)
+    move = _post(client, customer)
+    _quote(client, hauler, move["id"], 50_000)
+
+    kinds = {i["provider_id"]: i["haulage"] for i in _near(client)}
+    assert kinds == {str(tow_only.id): False, str(hauler.id): True}

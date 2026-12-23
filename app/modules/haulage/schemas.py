@@ -27,6 +27,9 @@ class NearbyTruckOut(BaseModel):
     distance_km: float = Field(description="Straight-line distance, rounded to 0.1 km.")
     latitude: float = Field(description="Approximate: rounded to about 1 km, never exact.")
     longitude: float = Field(description="Approximate: rounded to about 1 km, never exact.")
+    haulage: bool = Field(
+        False, description="Also carries goods and cars (has quoted on haulage moves)."
+    )
 
 
 class NearbyTrucksOut(BaseModel):
