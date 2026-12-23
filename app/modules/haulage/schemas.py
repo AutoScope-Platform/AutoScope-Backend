@@ -227,3 +227,19 @@ class MoveList(BaseModel):
 class BookedOut(BaseModel):
     move: MoveOut
     job: JobOut
+
+
+class SearchCompanyOut(BaseModel):
+    name: str
+    distance_km: float = Field(description="From the company's truck to the pickup, rounded.")
+    status: str = Field(description="pending, accepted, declined or expired.")
+    seen: bool = Field(description="The company's app has shown them the request.")
+
+
+class SearchProgressOut(BaseModel):
+    status: str
+    paid: bool = Field(description="Trucks are only asked once the fare is paid into escrow.")
+    round: int
+    max_rounds: int
+    radius_km: float
+    companies: list[SearchCompanyOut]

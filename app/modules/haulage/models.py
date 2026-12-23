@@ -115,6 +115,8 @@ class JobOffer(UUIDPrimaryKey, Timestamps, Base):
         enum_type(OfferStatus), default=OfferStatus.PENDING, index=True
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # When the provider's app first showed them the request; the customer sees who is looking.
+    seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 # ======================================================================================

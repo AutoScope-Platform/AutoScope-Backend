@@ -36,6 +36,7 @@ from app.modules.haulage.schemas import (
     PlaceIn,
     PresenceIn,
     PresenceOut,
+    SearchProgressOut,
     SosJobOut,
     TrackingOut,
     TrackingSessionOut,
@@ -188,6 +189,17 @@ def jobs(
 def get_job(job_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
     job, tx = service.get_job(db, job_id, user)
     return _out(db, job, user, tx)
+
+
+@router.get(
+    "/haulage/jobs/{job_id}/search",
+    response_model=SearchProgressOut,
+    summary="Customer: which nearby tow companies were sent the request and who opened it",
+    responses=error_responses(404),
+)
+def search_progress(job_id: uuid.UUID, user: CurrentUser, db: Session = Depends(get_db)):
+    job, _ = service.get_job(db, job_id, user)
+    return service.search_progress(db, job)
 
 
 @router.get(

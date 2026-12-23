@@ -419,7 +419,44 @@ def list_offers(db: Session, provider: User) -> list[tuple[JobOffer, HaulageJob]
         )
         .order_by(HaulageJob.is_sos.desc(), JobOffer.distance_m)
     ).all()
+    now = utcnow()
+    unseen = [o for o, _ in rows if o.seen_at is None]
+    for offer in unseen:
+        offer.seen_at = now
+    if unseen:
+        db.commit()
+        for offer in unseen:
+            publish("job.offer_seen", job_id=str(offer.job_id), provider_id=str(provider.id))
     return [(o, j) for o, j in rows]
+
+
+def search_progress(db: Session, job: HaulageJob) -> dict:
+    """For the customer while the search runs: which nearby companies were sent the request,
+    which of them opened it, and who said no. Company names and rounded distances only."""
+    tx = payments.get_transaction(db, job.transaction_id)
+    rows = db.execute(
+        select(JobOffer, User)
+        .join(User, User.id == JobOffer.provider_id)
+        .where(JobOffer.job_id == job.id)
+        .order_by(JobOffer.created_at)
+    ).all()
+    radius = (SOS_RADIUS_KM if job.is_sos else RADIUS_KM) * max(job.dispatch_rounds, 1)
+    return {
+        "status": tx.status,
+        "paid": tx.paid_at is not None,
+        "round": job.dispatch_rounds,
+        "max_rounds": MAX_ROUNDS,
+        "radius_km": radius,
+        "companies": [
+            {
+                "name": user.display_name,
+                "distance_km": round(offer.distance_m / 1000, 1),
+                "status": offer.status,
+                "seen": offer.seen_at is not None,
+            }
+            for offer, user in rows
+        ],
+    }
 
 
 def _my_offer(db: Session, provider: User, offer_id: uuid.UUID) -> JobOffer:

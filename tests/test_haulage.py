@@ -299,3 +299,28 @@ def test_expired_mobile_presence_is_ineligible_for_dispatch(client, db, customer
 
     _pay(client, customer, _request(client, customer))
     assert _offers(client, provider) == []
+
+
+def test_customer_sees_which_companies_got_and_opened_the_request(client, db, customer):
+    near = _provider(client, db, 6.43, 3.43)
+    far = _provider(client, db, 6.44, 3.44)
+    job = _request(client, customer)
+    before = client.get(
+        f"{API}/haulage/jobs/{job['id']}/search", headers=auth_headers(customer)
+    ).json()
+    assert before["paid"] is False and before["companies"] == []  # nothing is sent before payment
+    _pay(client, customer, job)
+    _offers(client, near)  # only this company opens the app
+    progress = client.get(f"{API}/haulage/jobs/{job['id']}/search", headers=auth_headers(customer))
+    assert progress.status_code == 200, progress.text
+    body = progress.json()
+    assert body["paid"] is True and body["status"] == "searching"
+    seen = {c["name"]: c["seen"] for c in body["companies"]}
+    assert seen == {near.display_name: True, far.display_name: False}
+    stranger = make_user(db, Role.VEHICLE_OWNER)
+    assert (
+        client.get(
+            f"{API}/haulage/jobs/{job['id']}/search", headers=auth_headers(stranger)
+        ).status_code
+        == 404
+    )
