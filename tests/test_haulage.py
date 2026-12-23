@@ -367,3 +367,22 @@ def test_requests_nobody_takes_are_cancelled_after_30_minutes(client, db, custom
     db.expire_all()
     after = client.get(f"{API}/haulage/jobs/{job['id']}", headers=auth_headers(customer)).json()
     assert after["status"] == "cancelled" and after["escrow_status"] == "refunded"
+
+
+def test_an_offer_that_ran_out_comes_back_until_someone_accepts(client, db, customer):
+    from app.modules.haulage.models import JobOffer
+
+    slow = _provider(client, db, 6.43, 3.42)
+    no = _provider(client, db, 6.431, 3.421)
+    job = _request(client, customer)
+    _pay(client, customer, job)
+    declined = _offers(client, no)[0]
+    client.post(f"{API}/haulage/offers/{declined['offer_id']}/decline", headers=auth_headers(no))
+    for round_ in range(6):  # well past the rounds in which the search area grows
+        assert len(_offers(client, slow)) == 1, f"round {round_}"
+        for offer in db.query(JobOffer).filter(JobOffer.status == "pending").all():
+            offer.expires_at = utcnow() - timedelta(seconds=1)  # the countdown ran out
+        db.commit()
+        service.redispatch_searching(db)
+        db.expire_all()
+    assert _offers(client, no) == []  # a company that said no is not asked again

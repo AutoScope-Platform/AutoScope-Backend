@@ -271,7 +271,8 @@ def _on_payment_succeeded(event: Event) -> None:
 def dispatch(db: Session, job: HaulageJob) -> int:
     """Offer the job to the nearest available providers. Returns how many were offered."""
     job.dispatch_rounds += 1
-    radius_km = (SOS_RADIUS_KM if job.is_sos else RADIUS_KM) * job.dispatch_rounds
+    # The area grows for the first MAX_ROUNDS rounds, then the search keeps asking at that size.
+    radius_km = (SOS_RADIUS_KM if job.is_sos else RADIUS_KM) * min(job.dispatch_rounds, MAX_ROUNDS)
     limit = SOS_OFFERS_PER_ROUND if job.is_sos else OFFERS_PER_ROUND
     point = _point(job.pickup_lat, job.pickup_lng)
     distance = func.ST_Distance(ProviderLocation.location, point)
@@ -285,7 +286,10 @@ def dispatch(db: Session, job: HaulageJob) -> int:
             busy_today(),
         )
     )
-    already_offered = select(JobOffer.provider_id).where(JobOffer.job_id == job.id)
+    # A company whose offer ran out gets it again next round; one that declined does not.
+    already_offered = select(JobOffer.provider_id).where(
+        JobOffer.job_id == job.id, JobOffer.status != OfferStatus.EXPIRED
+    )
     rows = db.execute(
         select(ProviderLocation.user_id, distance)
         .join(User, User.id == ProviderLocation.user_id)
@@ -428,7 +432,6 @@ def redispatch_searching(db: Session) -> int:
         .join(Transaction, Transaction.id == HaulageJob.transaction_id)
         .where(
             Transaction.status == TxStatus.SEARCHING,
-            HaulageJob.dispatch_rounds < MAX_ROUNDS,
             HaulageJob.id.not_in(pending_jobs),
         )
     ):
@@ -472,7 +475,9 @@ def search_progress(db: Session, job: HaulageJob) -> dict:
         .where(JobOffer.job_id == job.id)
         .order_by(JobOffer.created_at)
     ).all()
-    radius = (SOS_RADIUS_KM if job.is_sos else RADIUS_KM) * max(job.dispatch_rounds, 1)
+    radius = (SOS_RADIUS_KM if job.is_sos else RADIUS_KM) * min(
+        max(job.dispatch_rounds, 1), MAX_ROUNDS
+    )
     return {
         "status": tx.status,
         "paid": tx.paid_at is not None,
