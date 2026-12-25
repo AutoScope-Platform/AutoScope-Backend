@@ -812,6 +812,31 @@ def set_picture(db: Session, user: User, kind: str, data: bytes) -> User:
     return user
 
 
+def admin_set_logo(
+    db: Session, user_id: uuid.UUID, data: bytes | None, *, admin: User, ip: str | None
+) -> User:
+    """Staff set or remove (`data=None`) a business's logo: the picture the apps show for it on
+    the map, in lists and on its profile. Logged in the audit trail."""
+    user = get_user(db, user_id)
+    if data is None:
+        remove_picture(db, user, "logo")
+        action = "Removed business logo"
+    else:
+        set_picture(db, user, "logo", data)
+        action = "Changed business logo"
+    audit.record(
+        db,
+        category=AuditCategory.ADMIN,
+        action=action,
+        actor_id=admin.id,
+        actor_name=admin.full_name,
+        target=user.ref,
+        ip_address=ip,
+    )
+    db.commit()
+    return user
+
+
 def remove_picture(db: Session, user: User, kind: str) -> User:
     column = f"{kind}_key"
     old = getattr(user, column)

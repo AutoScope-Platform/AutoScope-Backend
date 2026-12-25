@@ -111,3 +111,47 @@ def test_admin_sees_one_listing_in_any_status(client, db):
         client.get(f"{API}/admin/listings/{listing.id}", headers=auth_headers(seller)).status_code
         == 403
     )
+
+
+def test_admin_changes_and_removes_a_business_logo(client, db):
+    from app.core.audit import AuditLog
+    from tests.test_profile_pictures import PNG
+
+    admin = make_user(db, Role.ADMIN)
+    garage = make_user(db, Role.MECHANIC, business_name="Wuse Auto Clinic")
+    url = f"{API}/admin/users/{garage.id}/logo"
+
+    put = client.put(
+        url, headers=auth_headers(admin), files={"file": ("logo.png", PNG, "image/png")}
+    )
+    assert put.status_code == 200, put.text
+    assert put.json()["logo_url"] and put.json()["photo_url"]  # the apps show it straight away
+    db.refresh(garage)
+    assert garage.logo_key
+    assert (
+        db.query(AuditLog).filter_by(action="Changed business logo", target=garage.ref).count() == 1
+    )
+
+    bad = client.put(
+        url, headers=auth_headers(admin), files={"file": ("x.pdf", b"%PDF-1.7", "application/pdf")}
+    )
+    assert bad.status_code == 400 and bad.json()["error"]["code"] == "invalid_file_type"
+
+    gone = client.delete(url, headers=auth_headers(admin))
+    assert gone.status_code == 200 and gone.json()["logo_url"] is None
+    assert (
+        db.query(AuditLog).filter_by(action="Removed business logo", target=garage.ref).count() == 1
+    )
+
+    # Not staff: refused. A customer account has no logo to set.
+    other = make_user(db, Role.MECHANIC)
+    assert (
+        client.put(
+            url, headers=auth_headers(other), files={"file": ("l.png", PNG, "image/png")}
+        ).status_code
+        == 403
+    )
+    customer = make_user(db, Role.VEHICLE_OWNER)
+    r = client.put(f"{API}/admin/users/{customer.id}/logo", headers=auth_headers(admin),
+                   files={"file": ("l.png", PNG, "image/png")})  # fmt: skip
+    assert r.status_code == 403 and r.json()["error"]["code"] == "not_a_business"
