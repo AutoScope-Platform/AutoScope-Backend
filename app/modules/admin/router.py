@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, File, Query, Request, Response, UploadFile
 from sqlalchemy.orm import Session
 
 from app.core.audit import AuditCategory
@@ -179,6 +179,34 @@ def user_detail(user_id: uuid.UUID, db: Session = Depends(get_db)):
     dependencies=[Depends(require_admin)],
 )
 def business_profile(user_id: uuid.UUID, db: Session = Depends(get_db)):
+    return details.business_profile(db, user_id)
+
+
+@router.put(
+    "/admin/users/{user_id}/logo",
+    response_model=BusinessProfileOut,
+    summary="Change a business's logo (JPEG, PNG or WebP, up to 5 MB); shown on the map and lists",
+    responses=error_responses(400, 403, 404),
+)
+async def set_business_logo(
+    user_id: uuid.UUID, request: Request, file: UploadFile = File(...),
+    admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):  # fmt: skip
+    identity.admin_set_logo(db, user_id, await file.read(), admin=admin, ip=client_ip(request))
+    return details.business_profile(db, user_id)
+
+
+@router.delete(
+    "/admin/users/{user_id}/logo",
+    response_model=BusinessProfileOut,
+    summary="Remove a business's logo (the apps fall back to its profile photo, then its initial)",
+    responses=error_responses(403, 404),
+)
+def remove_business_logo(
+    user_id: uuid.UUID, request: Request,
+    admin: User = Depends(require_admin), db: Session = Depends(get_db),
+):  # fmt: skip
+    identity.admin_set_logo(db, user_id, None, admin=admin, ip=client_ip(request))
     return details.business_profile(db, user_id)
 
 
